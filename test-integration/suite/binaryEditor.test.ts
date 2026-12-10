@@ -11,6 +11,7 @@
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { BinaryEditorProvider } from '../../src/host/BinaryEditorProvider';
+import { fakePanel, waitFor } from './tools/hostHarness';
 
 const TABLE_VIEW = 'dataExplorer.tableView';
 const BINARY_SLDD_VIEW = 'dataExplorer.binarySlddView';
@@ -26,6 +27,12 @@ function wsUri(name: string): vscode.Uri {
   const ws = vscode.workspace.workspaceFolders?.[0];
   assert.ok(ws, 'a workspace folder must be open');
   return vscode.Uri.joinPath(ws.uri, name);
+}
+
+// A classic `.mdl` beside the workspace folder (test-integration/fixtures/legacy): a model this
+// view shows read-only, which it hands on to no other editor, as it now hands on a `.slx`.
+function mdlUri(): vscode.Uri {
+  return vscode.Uri.joinPath(wsUri('.'), '..', 'legacy', 'legacyClassic.mdl');
 }
 
 // A throwaway webview panel to resolve the editor into. Any viewType works: the
@@ -61,8 +68,8 @@ suite('BinaryEditorProvider', () => {
     doc.dispose(); // no-op, but exercises the CustomDocument contract
   });
 
-  test('resolving a binary .slx renders the read-only webview shell (CSP + nonce)', async () => {
-    const uri = wsUri('model.slx');
+  test('resolving a .mdl renders the read-only webview shell (CSP + nonce)', async () => {
+    const uri = mdlUri();
     const token = new vscode.CancellationTokenSource().token;
     const doc = await provider.openCustomDocument(uri, {} as vscode.CustomDocumentOpenContext, token);
     const panel = makePanel();
@@ -89,7 +96,7 @@ suite('BinaryEditorProvider', () => {
     // checks the string a REAL webview was handed, which is what the renderer sees.
     // An absent element makes renderBanners a no-op — a file that opened short then
     // says so nowhere.
-    const uri = wsUri('model.slx');
+    const uri = mdlUri();
     const token = new vscode.CancellationTokenSource().token;
     const doc = await provider.openCustomDocument(uri, {} as vscode.CustomDocumentOpenContext, token);
     const panel = makePanel();
@@ -109,6 +116,26 @@ suite('BinaryEditorProvider', () => {
     }
   });
 
+  test('resolving a .slx redirects to the model editor and disposes the binary panel', async () => {
+    const uri = wsUri('model.slx');
+    const token = new vscode.CancellationTokenSource().token;
+    const doc = await provider.openCustomDocument(uri, {} as vscode.CustomDocumentOpenContext, token);
+    const panel = makePanel();
+    let disposed = false;
+    panel.onDidDispose(() => (disposed = true));
+
+    await provider.resolveCustomEditor(doc, panel, token);
+
+    // A `.slx` has its own editor, the default for *.slx, which edits its Model Workspace: one that
+    // lands here (a restored tab, an editor association) is sent there, as a .mat is to its own.
+    assert.ok(disposed, 'the redundant binary panel disposes itself after redirect');
+    const found = () =>
+      vscode.window.tabGroups.all
+        .flatMap((g) => g.tabs)
+        .some((t) => (t.input as { viewType?: string } | undefined)?.viewType === 'dataExplorer.modelView');
+    await waitFor('the model editor tab the redirect opened', found);
+  });
+
   test('resolving a binary (zip) .sldd redirects to the writable binary-sldd view and disposes the binary panel', async () => {
     const uri = wsUri('binary.sldd');
     const token = new vscode.CancellationTokenSource().token;
@@ -124,21 +151,17 @@ suite('BinaryEditorProvider', () => {
     // redirect above.
     assert.ok(disposed, 'the redundant binary panel disposes itself after redirect');
 
-    // Poll for the binarySlddView tab the redirect opened.
-    const start = Date.now();
-    let found = false;
-    while (Date.now() - start < 5000) {
-      found = vscode.window.tabGroups.all
+    // Wait for the binarySlddView tab the redirect opened.
+    const found = () =>
+      vscode.window.tabGroups.all
         .flatMap((g) => g.tabs)
         .some(
           (t) =>
             (t.input as { viewType?: string; uri?: vscode.Uri })?.viewType === BINARY_SLDD_VIEW &&
             (t.input as { uri?: vscode.Uri })?.uri?.toString() === uri.toString(),
         );
-      if (found) break;
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    assert.ok(found, 'the binary (zip) .sldd was redirected into the writable view');
+    await waitFor('the binarySlddView tab the redirect opens', found);
+    assert.ok(found(), 'the binary (zip) .sldd was redirected into the writable view');
   });
 
   test('resolving an editable JSON .sldd redirects to the table view and disposes the binary panel', async () => {
@@ -154,30 +177,39 @@ suite('BinaryEditorProvider', () => {
     // The editable JSON path calls openWith(tableView) and disposes THIS panel.
     assert.ok(disposed, 'the redundant binary panel disposes itself after redirect');
 
-    // Poll for the tableView tab the redirect opened.
-    const start = Date.now();
-    let found = false;
-    while (Date.now() - start < 5000) {
-      found = vscode.window.tabGroups.all
+    // Wait for the tableView tab the redirect opened.
+    const found = () =>
+      vscode.window.tabGroups.all
         .flatMap((g) => g.tabs)
         .some(
           (t) =>
             (t.input as { viewType?: string; uri?: vscode.Uri })?.viewType === TABLE_VIEW &&
             (t.input as { uri?: vscode.Uri })?.uri?.toString() === uri.toString(),
         );
-      if (found) break;
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    assert.ok(found, 'the editable JSON .sldd was redirected into the table view');
+    await waitFor('the tableView tab the redirect opens', found);
+    assert.ok(found(), 'the editable JSON .sldd was redirected into the table view');
   });
 
-  test('the onSelect relay is invoked wiring (defaults to undefined until set)', () => {
+  test('the onSelect relay is invoked wiring (defaults to undefined until set)', async () => {
     // The provider exposes an optional onSelect hook wired by extension.ts to feed
-    // the Property Inspector. It is undefined until assigned; assigning it is safe.
+    // the Property Inspector. It is undefined until assigned; once it is, a row the
+    // view selects reaches it with the document the view shows.
     assert.strictEqual(provider.onSelect, undefined);
-    let called: unknown = null;
-    provider.onSelect = (uriString, rowIds) => (called = { uriString, rowIds });
-    provider.onSelect!('file:///x', ['row1']);
-    assert.deepStrictEqual(called, { uriString: 'file:///x', rowIds: ['row1'] });
+    const selected: [string, string[]][] = [];
+    provider.onSelect = (uriString, rowIds) => selected.push([uriString, rowIds]);
+    const uri = mdlUri();
+    const token = new vscode.CancellationTokenSource().token;
+    const doc = await provider.openCustomDocument(uri, {} as vscode.CustomDocumentOpenContext, token);
+    const view = fakePanel();
+    try {
+      await provider.resolveCustomEditor(doc, view.panel, token);
+      view.send({ type: 'ready' });
+      await waitFor('the first paint', () => view.posts.some((m) => m.type === 'setRows'));
+      const rowId: string = view.posts.find((m) => m.type === 'setRows').rows[0].ID;
+      view.send({ type: 'select', rowIds: [rowId] });
+      assert.deepStrictEqual(selected, [[uri.toString(), [rowId]]]);
+    } finally {
+      view.close();
+    }
   });
 });

@@ -1,23 +1,21 @@
 // Copyright 2026 The MathWorks, Inc.
-// Integration tests for PropertiesViewProvider. Its untested logic is the
-// ready/pending buffering state machine: showNode()/clear() called before the
-// webview signals 'ready' must buffer and flush on ready, and calls after ready
-// must post immediately. VS Code only hands a real WebviewView to a contributed
-// view on resolve, so we drive resolveWebviewView with a minimal fake webview
-// that records postMessage — the provider's branching (the code under test) is
-// real, and getHtml still builds genuine vscode.Uri values. buildPropertyGroups
-// is covered separately by the piBuilder vitest suite.
+// PropertiesViewProvider's wiring of the inspector's page (view's InspectorPage): the view's
+// `ready` is the page's `loaded`, and a disposed view is the page's `closed`. VS Code only hands a
+// real WebviewView to a contributed view on resolve, so resolveWebviewView is driven with a minimal
+// fake webview that records postMessage. What the page sends on which `ready`, on a clear and for a
+// node shown again is view's test/inspectorPage.test.ts; the referrer the provider hands a link
+// click is navigateReferrer.test.ts.
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { PropertiesViewProvider } from '../../src/host/PropertiesViewProvider';
 
 // A node whose toPIObject yields one group with one property, so showNode
 // produces a non-empty groups payload (mirrors the piBuilder contract).
-function fakeNode() {
+function fakeNode(name = 'Kp') {
   return {
     toPIObject() {
       return {
-        objects: [{ Name: 'Kp' }],
+        objects: [{ Name: name }],
         propertySheet: {
           groups: [{ name: 'g', displayName: 'General', items: [{ type: 'property', name: 'Name' }] }],
           properties: [{ name: 'Name', displayName: 'Name' }],
@@ -106,48 +104,16 @@ suite('PropertiesViewProvider', () => {
     assert.strictEqual(rec.posted[0].groups[0].properties[0].name, 'Name');
   });
 
-  test('showNode after ready posts immediately', () => {
+  test('a disposed view takes what it held with it: the next view starts empty', () => {
     const provider = new PropertiesViewProvider(extensionUri());
-    const rec = fakeView(extensionUri());
-    provider.resolveWebviewView(rec.view);
-    rec.fireReady();
+    const first = fakeView(extensionUri());
+    provider.resolveWebviewView(first.view);
+    provider.showNode(fakeNode()); // waiting for a ready that never comes
+    first.fireDispose();
 
-    provider.showNode(fakeNode());
-    assert.strictEqual(rec.posted.length, 1, 'a ready view posts on showNode');
-    assert.strictEqual(rec.posted[0].type, 'showProps');
-  });
-
-  test('clear after ready posts an empty message', () => {
-    const provider = new PropertiesViewProvider(extensionUri());
-    const rec = fakeView(extensionUri());
-    provider.resolveWebviewView(rec.view);
-    rec.fireReady();
-
-    provider.clear();
-    assert.strictEqual(rec.posted.length, 1);
-    assert.strictEqual(rec.posted[0].type, 'empty');
-  });
-
-  test('clear before ready discards any pending node (no post on ready)', () => {
-    const provider = new PropertiesViewProvider(extensionUri());
-    const rec = fakeView(extensionUri());
-
-    provider.showNode(fakeNode()); // buffered
-    provider.clear(); // clears the buffer
-    provider.resolveWebviewView(rec.view);
-    rec.fireReady();
-
-    assert.strictEqual(rec.posted.length, 0, 'a cleared buffer posts nothing on ready');
-  });
-
-  test('after dispose, showNode buffers again instead of posting to a dead view', () => {
-    const provider = new PropertiesViewProvider(extensionUri());
-    const rec = fakeView(extensionUri());
-    provider.resolveWebviewView(rec.view);
-    rec.fireReady();
-
-    rec.fireDispose(); // the view goes away
-    provider.showNode(fakeNode());
-    assert.strictEqual(rec.posted.length, 0, 'no post to a disposed view');
+    const second = fakeView(extensionUri());
+    provider.resolveWebviewView(second.view);
+    second.fireReady();
+    assert.deepStrictEqual(second.posted, [], 'nothing of the view that went');
   });
 });

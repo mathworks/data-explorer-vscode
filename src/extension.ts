@@ -2,26 +2,28 @@
 import * as vscode from 'vscode';
 import { SectionsTreeProvider } from './host/SectionsTreeProvider.js';
 import { PropertiesViewProvider } from './host/PropertiesViewProvider.js';
+import { InspectorSelection } from 'data-explorer-view/model';
+import { invalidate, findNode } from 'data-explorer-view/host';
 import { BinaryEditorProvider } from './host/BinaryEditorProvider.js';
 import { SlddTextEditorProvider } from './host/SlddTextEditorProvider.js';
 import { BinarySlddEditorProvider } from './host/BinarySlddEditorProvider.js';
+import { MODEL_EDITOR, MatEditorProvider } from './host/MatEditorProvider.js';
 import { HealthDecorationProvider } from './host/HealthDecorationProvider.js';
-import { invalidate, findNode } from './host/SlddModel.js';
 import { isEditableJsonSlddBytes, exceedsTextSyncLimit, isZipBytes } from './host/slddFormat.js';
 import { handleNavigate, requestSelect } from './host/navigate.js';
 import { invalidateUsageGraph } from './host/usageGraph.js';
-import { clearUsageSources } from './host/usageSources.js';
+import { clearSources } from './host/sourceReads.js';
 import { searchDataSources } from './host/searchSources.js';
 import { openAddGalleryInActiveView } from './host/editorHub.js';
+import { followContentChanges } from './host/workspaceChange.js';
 import {
   listEntries,
   reindexFile,
   removeFile,
   invalidate as invalidateNameIndex,
 } from './host/nameIndex.js';
-import { isSectionRowId } from './common/sectionRowId.js';
-import { isSupportedPath, SUPPORTED_GLOB } from './common/fileTypes.js';
-import { isSlddFile, isTomlProjectFile } from 'data-explorer-core';
+import { SUPPORTED_GLOB } from './common/fileTypes.js';
+import { extOf, isMatFile, isSlddFile, isSupportedPath, isTomlProjectFile } from 'data-explorer-core';
 
 function isSlddUri(uri: vscode.Uri | undefined): boolean {
   return !!uri && isSlddFile(uri.path);
@@ -30,9 +32,11 @@ function isSlddUri(uri: vscode.Uri | undefined): boolean {
 // The ONE format→editor rule: which viewType a URI belongs in, decided by its
 // CONTENT. Editable JSON .sldd → the text-backed table view (native undo/redo);
 // compressed-binary (zip/OPC) .sldd → the writable BinarySlddEditorProvider
-// (table editing + re-zip on save); a `matlab.toml` → the project view, which is
-// BinaryEditorProvider under a second view type; everything else → the read-only
-// BinaryEditorProvider, which opens any bytes.
+// (table editing + re-zip on save); a `.mat` → the writable MatEditorProvider, by
+// name, since every MAT-file it can read it can also edit (one it cannot save opens
+// there read-only); a `matlab.toml` → the project view, which is BinaryEditorProvider
+// under a second view type; everything else → the read-only BinaryEditorProvider,
+// which opens any bytes.
 //
 // A JSON .sldd larger than VS Code's TextDocument sync limit is NOT treated as
 // editable: the CustomTextEditorProvider can't resolve it (the ext host can't
@@ -54,6 +58,9 @@ async function bestViewType(uri: vscode.Uri): Promise<string> {
   // BinaryEditorProvider.projectViewType. Returning `viewType` here instead would be a dead
   // open: that entry's selector does not match `matlab.toml`, so VS Code has nothing to resolve.
   if (isTomlProjectFile(uri.path)) return BinaryEditorProvider.projectViewType;
+  if (isMatFile(uri.path)) return MatEditorProvider.viewType;
+  // A `.slx` opens in the model editor, its Model Workspace editable (a `.mdl` stays read-only).
+  if (extOf(uri.path) === '.slx') return MatEditorProvider.modelViewType;
   if (!isSlddFile(uri.path)) return BinaryEditorProvider.viewType;
   let bytes: Uint8Array;
   try {
@@ -83,28 +90,36 @@ async function openInBestEditor(uri: vscode.Uri, options?: { preview?: boolean }
   await vscode.commands.executeCommand('vscode.openWith', uri, viewType, openOptions);
 }
 
+// The file of the tab in focus, for a command run from the Command Palette, which
+// passes no argument. Read from the tab, not from activeTextEditor: while a table
+// has focus there is no active text editor (the table is a webview), and that is
+// exactly when the palette lists View as Text.
+function activeResourceUri(): vscode.Uri | undefined {
+  const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+  if (input instanceof vscode.TabInputCustom || input instanceof vscode.TabInputText) return input.uri;
+  return vscode.window.activeTextEditor?.document.uri;
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   const provider = new SectionsTreeProvider(context.extensionUri);
   const piProvider = new PropertiesViewProvider(context.extensionUri);
 
-  // Resolve a selection (from table or tree) into a node and push it to the PI.
-  // Section rows (id `section:<key>`) have no properties, so clear the PI.
-  const showSelection = (uriString: string, rowIds: string[]): void => {
-    const first = rowIds && rowIds.length > 0 ? rowIds[0] : undefined;
-    if (!first || isSectionRowId(first)) {
-      piProvider.clear();
-      return;
-    }
-    const node = findNode(uriString, first);
-    if (node) piProvider.showNode(node);
-    else piProvider.clear();
-  };
+  // Resolve a table's selection into a node and push it to the PI (inspectorSelection.ts).
+  // Section rows (id `section:<key>`) have no properties, so they clear the PI.
+  const inspector = new InspectorSelection(piProvider, findNode);
+  const showSelection = (uriString: string, rowIds: string[]): void => inspector.show(uriString, rowIds);
+  // A document's tree changed under the inspector: an edit, an undo or a redo, a save, a revert
+  // or a reload rebuilt its nodes under the same ids. Node ids are paths, so the node the
+  // inspector shows is found again in the tree as it now is, and never goes on showing one the
+  // table no longer does. One answer for every editor that says so.
+  const refreshInspector = (uriString: string): void => inspector.refresh(uriString);
 
   // Usage-column link click: open the referenced file (opened non-preview so the
   // navigated-to tab persists) and select the target row there. Shared by both
-  // providers so navigation works from any table.
-  const navigate = (target: string): void => {
-    void handleNavigate(target, (uri) => openInBestEditor(uri));
+  // providers so navigation works from any table. `from` is the document the link was
+  // clicked in: a bare file name opens the copy the tree shows under it.
+  const navigate = (target: string, from?: string): void => {
+    void handleNavigate(target, (uri) => openInBestEditor(uri), from, (ref, r) => provider.resolveReference(ref, r));
   };
 
   // The inspector navigates through the same closure as the tables.
@@ -119,12 +134,28 @@ export function activate(context: vscode.ExtensionContext): void {
   const textProvider = new SlddTextEditorProvider(context);
   textProvider.onSelect = (uriString, rowIds) => showSelection(uriString, rowIds);
   textProvider.onNavigate = navigate;
+  textProvider.onChanged = refreshInspector;
 
   // Compressed-binary .sldd opens in this writable provider (table editing +
   // re-zip on save). Shares the selection→PI and navigate wiring.
   const binarySlddProvider = new BinarySlddEditorProvider(context);
   binarySlddProvider.onSelect = (uriString, rowIds) => showSelection(uriString, rowIds);
   binarySlddProvider.onNavigate = navigate;
+  binarySlddProvider.onChanged = refreshInspector;
+
+  // A MAT-file opens in this writable provider (edits through core's session, save
+  // through core's writer). Shares the selection→PI and navigate wiring.
+  const matProvider = new MatEditorProvider(context);
+  matProvider.onSelect = (uriString, rowIds) => showSelection(uriString, rowIds);
+  matProvider.onNavigate = navigate;
+  matProvider.onChanged = refreshInspector;
+
+  // A `.slx` model opens in the same engine's model editor: its Model Workspace edited by a
+  // MAT-file's rules, the rest of the model shown, a save the model's package. Same wiring.
+  const modelProvider = new MatEditorProvider(context, MODEL_EDITOR);
+  modelProvider.onSelect = (uriString, rowIds) => showSelection(uriString, rowIds);
+  modelProvider.onNavigate = navigate;
+  modelProvider.onChanged = refreshInspector;
 
   // Health badges/colors on tree rows (missing/cycle/modified). The tree
   // encodes each row's state into its resourceUri; this provider renders it.
@@ -234,6 +265,20 @@ export function activate(context: vscode.ExtensionContext): void {
       // document keeps that stack unambiguous.
       { webviewOptions: { retainContextWhenHidden: true }, supportsMultipleEditorsPerDocument: false },
     ),
+    vscode.window.registerCustomEditorProvider(
+      MatEditorProvider.viewType,
+      matProvider,
+      // One panel per document, for the binary .sldd editor's reason: one edit stack. So Split
+      // Right opens no second view of a MAT-file, as it opens none of a binary .sldd.
+      { webviewOptions: { retainContextWhenHidden: true }, supportsMultipleEditorsPerDocument: false },
+    ),
+    vscode.window.registerCustomEditorProvider(
+      MatEditorProvider.modelViewType,
+      modelProvider,
+      // One panel per document, for the MAT-file editor's reason: one edit stack. So Split Right
+      // opens no second view of a `.slx`, which the read-only view it replaces did.
+      { webviewOptions: { retainContextWhenHidden: true }, supportsMultipleEditorsPerDocument: false },
+    ),
     vscode.window.registerTreeDataProvider('dataExplorer.sections', provider),
     vscode.window.registerFileDecorationProvider(healthProvider),
     vscode.window.registerWebviewViewProvider(
@@ -256,11 +301,9 @@ export function activate(context: vscode.ExtensionContext): void {
     // A file's contents changed: drop its cached model (table) and rebuild the
     // reference index (tree), since edits may add or remove references. Also
     // reindex its entry names (no-op until the index is first built).
-    watcher.onDidChange((uri) => {
-      invalidate(uri.toString());
-      void reindexFile(uri);
-      refreshAll();
-    }),
+    // First, forget the shared source cache's entries if the write left the file's mtime and
+    // size where they were — see workspaceChange.ts.
+    followContentChanges(watcher, refreshAll),
     // Live edits in an open editor: invalidate the cached model and re-badge. Nothing
     // built from DISK is dropped here — see refreshBadges.
     vscode.workspace.onDidChangeTextDocument((e) => {
@@ -279,9 +322,11 @@ export function activate(context: vscode.ExtensionContext): void {
       // A dirty-state transition on any supported file changes the "modified"
       // health badge, so refresh decorations for supported docs. Also re-sync
       // the name index for live entry-name edits (e.g. renaming an entry in an
-      // open .sldd); reindexFile is a no-op until the index is first built.
+      // open .sldd); reindexFile is a no-op until the index is first built. Handed the
+      // document, because the first edit of a clean one arrives while it still reads
+      // clean: the index reads its text, not the file (documentText.ts).
       if (isSupportedPath(e.document.uri.path)) {
-        void reindexFile(e.document.uri);
+        void reindexFile(e.document.uri, e.document);
         refreshBadges();
       }
     }),
@@ -303,7 +348,7 @@ export function activate(context: vscode.ExtensionContext): void {
       // no eviction while a file can still be reached to be re-checked. A folder REMOVED
       // is the case where it cannot: its files leave `findFiles`, and their summaries
       // would sit in memory for the rest of the session.
-      clearUsageSources();
+      clearSources();
       refreshAll();
     }),
     // A tab opened in the wrong custom editor for its content: re-route it.
@@ -325,9 +370,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('dataExplorer.openFile', async (uri: vscode.Uri) => {
       if (!uri) return;
       // Route by content: editable JSON .sldd → text-backed table view (native
-      // undo/redo); binary/zip .sldd, .slx, .mat, .prj → read-only binary view;
-      // matlab.toml → the project view. Preview mode (italic, single reused tab)
-      // like the Explorer.
+      // undo/redo); binary/zip .sldd → the writable binary-sldd view; .mat → the
+      // MAT-file editor; .slx, .mdl, .prj → read-only binary view; matlab.toml → the
+      // project view. Preview mode (italic, single reused tab) like the Explorer.
       await openInBestEditor(uri, { preview: true });
     }),
     // Editor-tab toggle: open the current file in the Data Explorer or in VS Code's
@@ -341,15 +386,15 @@ export function activate(context: vscode.ExtensionContext): void {
     // SECOND tab for the URI rather than converting the current tab in place —
     // an editor tab's type is fixed for its lifetime, so table and text coexist
     // as separate tabs. Editor/title menu commands pass the active resource URI
-    // as the first argument; fall back to the active editor's document when
-    // invoked from the palette.
+    // as the first argument; from the palette, which passes none, the file is the
+    // active tab's (activeResourceUri).
     vscode.commands.registerCommand('dataExplorer.viewAsText', (uri?: vscode.Uri) => {
-      const target = uri ?? vscode.window.activeTextEditor?.document.uri;
+      const target = uri ?? activeResourceUri();
       if (!target) return;
       void vscode.commands.executeCommand('vscode.openWith', target, 'default');
     }),
     vscode.commands.registerCommand('dataExplorer.viewAsTable', async (uri?: vscode.Uri) => {
-      const target = uri ?? vscode.window.activeTextEditor?.document.uri;
+      const target = uri ?? activeResourceUri();
       if (!target) return;
       // Editable JSON .sldd → text-backed table (native undo/redo); else binary.
       await openInBestEditor(target);

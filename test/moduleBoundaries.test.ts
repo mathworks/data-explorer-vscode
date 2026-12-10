@@ -17,7 +17,7 @@
 // file in the data-explorer-core repo does the same for the package upstream; the two
 // share a walker and nothing else, because the invariants are not the same ones.
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   readModuleGraph,
@@ -38,21 +38,27 @@ const under = (dir: string, file: string): boolean => file === `${dir}.ts` || fi
 
 // A walker that silently read nothing would make every assertion below pass. Floors,
 // not counts — they fail if the tree moves or the matcher stops matching, and are not
-// meant to be bumped whenever a file is added.
+// meant to be bumped whenever a file is added. The module floor was 60 until the folder
+// reads, the hierarchy, Usage, search and the project page's model moved to core and view,
+// which left the tree at 60; 40 is still far above a walker that read nothing. The edge floor was
+// 100 until the editors' shared copies (clipboard, transfer, the structural edits) went for view's
+// and core's, which left fewer than 100; 60 is still far above a walker that read nothing.
 describe('the walker is actually reading this tree', () => {
   it('finds the modules and the imports between them', () => {
-    expect(graph.files.length).toBeGreaterThan(60);
+    expect(graph.files.length).toBeGreaterThan(40);
     expect(graph.files).toContain('extension.ts');
-    expect(runtimeEdges(graph).length).toBeGreaterThan(100);
+    expect(runtimeEdges(graph).length).toBeGreaterThan(60);
   });
 
   it('sees the `type` keyword, which the layering tests depend on', () => {
     // Without this, the two layering tests below would fail QUIETLY rather than
     // loudly: they would report erased edges as violations. Pinned on a known pair —
-    // `protocol.ts` names four host types and runs none of their code.
-    const protocolToHost = graph.edges.filter((e) => e.from === 'common/protocol.ts' && e.to?.startsWith('host/'));
-    expect(protocolToHost.length).toBeGreaterThan(0);
-    expect(protocolToHost.every((e) => e.typeOnly)).toBe(true);
+    // `table-main.ts` names the protocol's host messages and runs none of its code.
+    // (It was `protocol.ts` naming host types, until the drag and clipboard types it
+    // named became view's.)
+    const tableToProtocol = graph.edges.filter((e) => e.from === 'webview/table-main.ts' && e.to === 'common/protocol.ts');
+    expect(tableToProtocol.length).toBeGreaterThan(0);
+    expect(tableToProtocol.every((e) => e.typeOnly)).toBe(true);
     const hostRuns = runtimeEdges(graph).filter((e) => under('host', e.from) && under('host', e.to));
     expect(hostRuns.length, 'and a real value edge still reads as one').toBeGreaterThan(0);
   });
@@ -128,6 +134,19 @@ describe('data-explorer-core is used only through its published entries', () => 
   });
 });
 
+// Every `import('node:…')` in src/, by specifier: the lazy imports the walker does not read.
+const lazyBuiltins = new Set(
+  graph.files.flatMap((f) =>
+    [...blankCommentsAndKeepLines(readFileSync(repo(`src/${f}`), 'utf8')).matchAll(/\bimport\(\s*'(node:[^']+)'\s*\)/g)].map((m) => m[1]),
+  ),
+);
+// The web build's `external` list, as esbuild.mjs spells it.
+const webExternals = new Set(
+  [...(/web\s*\?\s*\{[\s\S]*?external:\s*\[([^\]]*)\]/.exec(readFileSync(repo('esbuild.mjs'), 'utf8'))?.[1] ?? '').matchAll(/'([^']+)'/g)].map(
+    (m) => m[1],
+  ),
+);
+
 describe('every third-party import is a declared dependency', () => {
   it('names nothing an install would not provide', () => {
     // `vscode` is the one exception, and not an oversight: it is injected by the running
@@ -151,13 +170,26 @@ describe('every third-party import is a declared dependency', () => {
     // therefore the real gate and this test does not replace it; it fails in the unit
     // suite in milliseconds with a file and a line, rather than as a resolve error at
     // the end of a full build, and it also covers modules the entry does not reach yet.
-    const builtins = graph.edges.filter((e) => e.specifier.startsWith('node:'));
+    //
+    // A type-only import names no module at run time, so one is allowed where the module it
+    // names is the one a lazy import loads (below): the type of what that import resolves to.
+    const builtins = graph.edges.filter((e) => e.specifier.startsWith('node:') && !(e.typeOnly && lazyBuiltins.has(e.specifier)));
     expect(describeEdges(builtins)).toEqual([]);
+  });
+
+  // The one exception, and how it stays one. A save's replace-by-rename (host/safeWrite.ts)
+  // needs Node's fs, which the web host does not have, so it imports it lazily, on the save
+  // path, and writes through `workspace.fs` when the import fails. The web bundle can only be
+  // built if that specifier is external there; this pins the two lists to each other, so a
+  // second lazy builtin cannot appear without the web build being told of it.
+  it('loads a builtin only lazily, and only one the web bundle leaves external', () => {
+    expect([...lazyBuiltins].sort()).toEqual([...webExternals].filter((e) => e.startsWith('node:')).sort());
+    expect(lazyBuiltins.size, 'the lazy import is still found').toBeGreaterThan(0);
   });
 });
 
 describe('the coverage exclude list matches the files it claims to', () => {
-  // The list in vitest.config.ts carries an instruction to keep it in sync with
+  // The list in vitest.config.ts used to carry an instruction to keep it in sync with
   // `grep -l "from 'vscode'" src/host/*.ts`, which is to say it was maintained by hand
   // against a rule nothing checked. Both directions of drift are silent and both
   // mislead in the same direction:
@@ -180,15 +212,38 @@ describe('the coverage exclude list matches the files it claims to', () => {
     .filter((f) => under('host', f))
     .filter((f) => graph.edges.some((e) => e.from === f && e.specifier === 'vscode'));
 
-  it('excludes every host file that imports vscode', () => {
+  // The vscode-importing host files a unit test loads anyway, so the unit report measures
+  // them: editorHub.ts names `vscode` for types only, and navigateBlockKeys and projectStore
+  // load the other two under `vi.mock('vscode')`. Excluding them hid coverage that exists.
+  const UNIT_TESTED_WITH_VSCODE = ['host/editorHub.ts', 'host/navigate.ts', 'host/projectStore.ts'];
+
+  it('excludes every host file that imports vscode, but the ones a unit test loads', () => {
     expect(importsVscode.length).toBeGreaterThan(0);
-    const missing = importsVscode.filter((f) => !excluded.includes(`src/${f}`));
+    const missing = importsVscode.filter((f) => !UNIT_TESTED_WITH_VSCODE.includes(f) && !excluded.includes(`src/${f}`));
     expect(missing.map((f) => `src/${f}`)).toEqual([]);
+  });
+
+  it('measures those, and each one earns its place', () => {
+    // A file that stops importing vscode needs no place here, and one no unit test loads any
+    // more reports the flat 0% the rule above is there to prevent.
+    const unitTests = readdirSync(repo('test'), { recursive: true })
+      .map(String)
+      .filter((f) => f.endsWith('.test.ts'))
+      .map((f) => readFileSync(repo(`test/${f}`), 'utf8'));
+    const loads = (file: string): boolean => {
+      const specifier = new RegExp(`['"](?:\\.\\./)+src/${file.replace(/\.ts$/, '')}(?:\\.js)?['"]`);
+      return unitTests.some((text) => specifier.test(text));
+    };
+    for (const file of UNIT_TESTED_WITH_VSCODE) {
+      expect(importsVscode, `src/${file} imports vscode`).toContain(file);
+      expect(excluded, `src/${file} is measured`).not.toContain(`src/${file}`);
+      expect(loads(file), `a unit test loads src/${file}`).toBe(true);
+    }
   });
 
   it('excludes no host file that does NOT import vscode', () => {
     // Every entry has to earn its place. A file whose `vscode` import was refactored
-    // away — the whole point of the nameIndex→nameExtract style split — becomes
+    // away — the whole point of the webviewHtml→webviewShell style split — becomes
     // measurable, and leaving it excluded throws away the coverage the split bought.
     const unearned = excluded
       .filter((p) => p.startsWith('src/host/') && !p.includes('*'))

@@ -11,8 +11,8 @@
 //
 // The rule this pins: the rows go out in the run that built them, and the Usage column
 // catches up. Which is observable as the POST COUNT — a cold graph paints twice (rows now,
-// annotated rows when the graph lands) and a warm one paints once — and that is a fact about
-// what the host does, not about how fast the machine it runs on is.
+// annotated rows when the graph lands) and a warm one paints once (view's JSON engine's test
+// now) — and that is a fact about what the host does, not about how fast the machine it runs on is.
 //
 // Needs the real host: `annotateDataRowsNow` answers from a graph built out of the workspace
 // and the open tabs, which only VS Code has.
@@ -20,6 +20,7 @@ import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { SlddTextEditorProvider } from '../../src/host/SlddTextEditorProvider';
 import { invalidateUsageGraph } from '../../src/host/usageGraph';
+import { quiet, waitFor } from './tools/hostHarness';
 
 function ctx(): vscode.ExtensionContext {
   const ext = vscode.extensions.getExtension('mathworks.simulink-data-explorer');
@@ -32,8 +33,6 @@ function wsUri(name: string): vscode.Uri {
   assert.ok(ws, 'a workspace folder must be open');
   return vscode.Uri.joinPath(ws.uri, name);
 }
-
-const settle = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -125,7 +124,7 @@ suite('A JSON .sldd table paints an undo from the model', () => {
       new vscode.CancellationTokenSource().token,
     );
     view.send({ type: 'ready' });
-    await settle(800);
+    await waitFor('the first paint', () => view.posts.some((m) => m.type === 'setRows'));
     assert.ok(
       view.posts.some((m) => m.type === 'setRows'),
       'the first paint sent the whole table',
@@ -143,7 +142,9 @@ suite('A JSON .sldd table paints an undo from the model', () => {
     view.posts.length = 0;
 
     await editArrayEntry(uri, 4242);
-    await settle(1500);
+    const paints = () => view.posts.filter((m) => m.type === 'updateEntryRows').length;
+    await waitFor('the rows at once, and again once the graph is built', () => paints() >= 2);
+    await quiet(1500, 'a third paint, or a rebuild of the table');
 
     const painted = view.posts.filter((m) => m.type === 'updateEntryRows');
     assert.strictEqual(
@@ -155,22 +156,6 @@ suite('A JSON .sldd table paints an undo from the model', () => {
     assert.ok(
       !view.posts.some((m) => m.type === 'setRows'),
       'and the table was never rebuilt',
-    );
-  }).timeout(60000);
-
-  test('sends them once when the graph is already built', async () => {
-    // Warm the graph, then edit: nothing is waited for, so there is nothing to catch up on.
-    await editArrayEntry(uri, 101);
-    await settle(1500);
-    view.posts.length = 0;
-
-    await editArrayEntry(uri, 202);
-    await settle(1500);
-
-    assert.deepStrictEqual(
-      view.posts.filter((m) => m.type === 'updateEntryRows' || m.type === 'setRows').map((m) => m.type),
-      ['updateEntryRows'],
-      `one paint for one change (saw ${JSON.stringify(view.posts.map((m) => m.type))})`,
     );
   }).timeout(60000);
 });

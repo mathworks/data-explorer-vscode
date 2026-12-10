@@ -19,12 +19,13 @@ import {
   paramLinksForBlock,
   blocksUsingVariable,
 } from '../../src/host/usageGraph';
+import { waitFor } from './tools/hostHarness';
 
-const BINARY_VIEW = 'dataExplorer.binaryView';
+const MODEL_VIEW = 'dataExplorer.modelView';
 
 // A block is asked for by its KEY, which is its SID — the fixture writes `SID="1"` on
 // Gain1 and `SID="2"` on Const1. A name identifies a block only within one system, so
-// the graph is not keyed by it (see test/blockSidIdentity.test.ts).
+// the graph is not keyed by it (see view's test/blockSidIdentity.test.ts).
 const GAIN1 = '1';
 const CONST1 = '2';
 
@@ -44,21 +45,20 @@ function standaloneUri(): vscode.Uri {
 // what re-runs buildGraph against the live open-tab set (the code path under test).
 // The retry also absorbs any lag between `openWith` resolving and the tab
 // appearing in vscode.window.tabGroups.
-async function pollRebuilt<T>(fn: () => Promise<T>, timeoutMs = 5000): Promise<T> {
-  const start = Date.now();
-  const attempt = async (): Promise<T> => {
-    invalidateUsageGraph();
-    // No prebuild: every query in `fn` builds the graph for the file it asks about. So
-    // invalidating is the whole of what this does, and it is what re-runs the build against
-    // the live open-tab set — the code path under test.
-    return fn();
-  };
-  let last: T = await attempt();
-  while (Date.now() - start < timeoutMs) {
-    if (last) return last;
-    await new Promise((r) => setTimeout(r, 50));
-    last = await attempt();
-  }
+async function pollRebuilt<T>(what: string, fn: () => Promise<T>, timeoutMs = 5000): Promise<T> {
+  let last!: T;
+  await waitFor(
+    what,
+    async () => {
+      invalidateUsageGraph();
+      // No prebuild: every query in `fn` builds the graph for the file it asks about. So
+      // invalidating is the whole of what this does, and it is what re-runs the build against
+      // the live open-tab set — the code path under test.
+      last = await fn();
+      return !!last;
+    },
+    timeoutMs,
+  );
   return last;
 }
 
@@ -95,12 +95,13 @@ suite('single-file Usage (open-tab union)', () => {
 
   test('opening the model in a tab resolves its intra-model Usage', async () => {
     const uri = standaloneUri();
-    await vscode.commands.executeCommand('vscode.openWith', uri, BINARY_VIEW);
+    // A `.slx` opens in the model editor, which registers its model as the read-only view did.
+    await vscode.commands.executeCommand('vscode.openWith', uri, MODEL_VIEW);
 
     // Forward edge (block-view Usage cell): Gain1's `Gain` param resolves to the
     // model-workspace variable Bp. Rebuild the graph so it unions in the now-open
     // tab, then read the edge.
-    const links = await pollRebuilt(async () => {
+    const links = await pollRebuilt('Gain1’s param link', async () => {
       const l = await paramLinksForBlock(uri.toString(), GAIN1);
       return l.length > 0 ? l : null;
     });

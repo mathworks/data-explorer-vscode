@@ -8,9 +8,9 @@
 //
 // There is now one graph per file being VIEWED, built over only the files that can change
 // that file's answers: the models whose reference chain reaches it, plus those models'
-// chains. The arithmetic is unit-tested (test/usageScope.test.ts) and the claim that makes
+// chains. The arithmetic is unit-tested (core's test/usageScope.test.ts) and the claim that makes
 // it safe — a scoped answer equals the whole-folder answer, for every file in a corpus of
-// real fixture bytes — is pinned in test/usageScopeEquality.test.ts.
+// real fixture bytes — is pinned in view's test/usageScopeEquality.test.ts.
 //
 // What neither can reach is this: whether the scope survives the trip through the real
 // `findFiles` + open-tab candidate set. So this asserts it against two graphs built in the
@@ -19,17 +19,18 @@
 // into the graph at all.
 //
 // This is the end-to-end statement, not the read count: what a build READS is pinned where
-// it can be counted, by injecting the reader (test/usageScopeEquality.test.ts, "what a
+// it can be counted, by injecting the reader (view's test/usageScopeEquality.test.ts, "what a
 // scoped build actually reads"). Here the observable is that a model which cannot reach the
 // opened file is absent from that file's graph — which is what the whole-window graph could
 // never say, because it held every model in the folder.
 //
-// Fixtures: test-integration/fixtures/usageorder (see usageOrder.test.ts). ctrlA.slx links
+// Fixtures: test-integration/fixtures/usageorder (see make-usageorder.mjs). ctrlA.slx links
 // sharedParams.sldd and has blocks; the workspace's own data.sldd is linked by nothing.
 import * as assert from 'assert';
 import * as vscode from 'vscode';
 import { ensureUsageGraph, invalidateUsageGraph } from '../../src/host/usageGraph';
-import type { UsageGraph } from '../../src/host/usageCells';
+import type { UsageGraph } from 'data-explorer-view/model';
+import { waitFor } from './tools/hostHarness';
 
 const BINARY_VIEW = 'dataExplorer.binaryView';
 const TABLE_VIEW = 'dataExplorer.tableView';
@@ -44,7 +45,7 @@ function ws(): vscode.Uri {
 }
 
 // The models live OUTSIDE the workspace folder, so `findFiles` never returns them and open
-// tabs are what feeds them in — the same arrangement usageOrder.test.ts relies on.
+// tabs are what feeds them in, as for every fixture set beside the workspace folder.
 const fixture = (name: string): string => vscode.Uri.joinPath(ws(), '..', 'usageorder', name).toString();
 const workspaceFile = (name: string): string => vscode.Uri.joinPath(ws(), name).toString();
 
@@ -79,18 +80,20 @@ suite('a Usage graph reads only what can change its own file’s answers', () =>
     // links its OWN copy of usageGraph (esbuild bundles each suite file separately), so
     // the extension's onDidChangeTabs wiring never clears THIS cache and invalidating
     // here is what re-runs the build against the live tab set.
-    let built: { forUnrelated: UsageGraph; forDict: UsageGraph } | null = null;
-    const start = Date.now();
-    while (Date.now() - start < 10000) {
-      invalidateUsageGraph();
-      const forUnrelated = await ensureUsageGraph(unrelated());
-      const forDict = await ensureUsageGraph(dict());
-      if (forDict.blocksUsing(dict(), 'SharedGain').length === 3) {
+    // Typed by assertion, not narrowed to null: it is assigned inside the wait.
+    let built = null as { forUnrelated: UsageGraph; forDict: UsageGraph } | null;
+    await waitFor(
+      'the dictionary’s own graph to resolve all three usages from the open tabs',
+      async () => {
+        invalidateUsageGraph();
+        const forUnrelated = await ensureUsageGraph(unrelated());
+        const forDict = await ensureUsageGraph(dict());
+        if (forDict.blocksUsing(dict(), 'SharedGain').length !== 3) return false;
         built = { forUnrelated, forDict };
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 50));
-    }
+        return true;
+      },
+      10000,
+    );
     assert.ok(built, 'the dictionary’s own graph resolves all three usages from the open tabs');
 
     // The control first, so the emptiness below cannot be a missing tab or a stale fixture:

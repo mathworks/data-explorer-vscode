@@ -9,16 +9,16 @@
 // VS Code's real undo stack, which the headless vitest suite cannot exercise —
 // so we assert it here.
 //
-// We cannot postMessage into the webview from the test host, and src/host does
-// not require() cleanly inside the Electron host (jsonc-parser), so — exactly as
-// liveEdit.test.ts does — we SIMULATE the provider's write-back: apply the
-// move's resulting full text as one WorkspaceEdit on the shared TextDocument,
-// then assert a single undo restores the original document byte-for-byte. The
-// move's byte-level correctness (uniquify/reparent/splice) is covered by the
-// vitest suites (structuralEdit, cutPasteEndToEnd); THIS test pins the one-edit,
-// one-undo contract against a live editor.
+// We cannot postMessage into the webview from the test host, so we SIMULATE the
+// provider's write-back: apply the move's resulting full text as one WorkspaceEdit
+// on the shared TextDocument, then assert a single undo restores the original
+// document byte-for-byte. The move's byte-level correctness (uniquify/reparent/
+// splice) is core's and view's vitest suites (structuralEdit, cutPasteEndToEnd),
+// and view's jsonEngine/gestures.test.ts runs the move through the engine; THIS
+// test pins the one-edit, one-undo contract against a live editor.
 import * as assert from 'assert';
 import * as vscode from 'vscode';
+import { waitFor } from './tools/hostHarness';
 
 const TABLE_VIEW = 'dataExplorer.tableView';
 
@@ -77,10 +77,8 @@ async function hostUndoWorks(): Promise<boolean> {
     await editor.edit((eb) => eb.insert(new vscode.Position(0, 0), 'x'));
     if (doc.getText() === before) return false; // the edit itself did not apply
     await vscode.commands.executeCommand('default:undo');
-    const start = Date.now();
-    while (Date.now() - start < 1500 && doc.getText() !== before) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
+    // A timeout here is the answer "no", which the catch below gives.
+    await waitFor('the canary undo to land', () => doc.getText() === before, 1500);
     return doc.getText() === before;
   } catch {
     return false;
@@ -157,13 +155,9 @@ suite('Data Explorer .sldd lazy-cut move — one edit, one undo', () => {
     );
     await vscode.commands.executeCommand('default:undo');
     // Undo is async in the Electron host: the command returns before the model
-    // mutation settles. Poll for the document to return to its original (clean)
+    // mutation settles. Wait for the document to return to its original (clean)
     // state instead of a fixed sleep, which raced and made this test flaky.
-    const undoStart = Date.now();
-    while (Date.now() - undoStart < 3000) {
-      if (!doc.isDirty && doc.getText() === originalText) break;
-      await new Promise((r) => setTimeout(r, 25));
-    }
+    await waitFor('one undo to restore the clean original', () => !doc.isDirty && doc.getText() === originalText);
 
     assert.strictEqual(doc.getText(), originalText, 'one undo restored the original text exactly');
     assert.strictEqual(doc.isDirty, false, 'and the document is clean again (a full single-step undo)');
@@ -172,41 +166,6 @@ suite('Data Explorer .sldd lazy-cut move — one edit, one undo', () => {
     assert.ok(
       vscode.extensions.getExtension('mathworks.simulink-data-explorer')?.isActive,
       'extension remains active through the move + undo',
-    );
-  });
-
-  test('cross-document source delete applies as its own WorkspaceEdit (separate undo step)', async () => {
-    // A cross-document cut pastes into the target, then deletes from the SOURCE
-    // document via that document's own WorkspaceEdit (SlddTextEditorProvider's
-    // deleteFromSourceDocument). There is a single editable .sldd fixture, so we
-    // model just the source side: opening the source document and applying a
-    // full-text delete-write is a distinct, revertible edit on THAT document —
-    // proving the cross-doc source edit is independent of any target edit.
-    const uri = slddUri();
-    const doc = await vscode.workspace.openTextDocument(uri);
-    await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
-
-    const originalText = doc.getText();
-    // Remove one entry (the source-delete half of a cross-document move).
-    const parsed = JSON.parse(originalText);
-    const partKey = Object.keys(parsed.__MW_TEXT_PARTS__)[0];
-    const entries = parsed.__MW_TEXT_PARTS__[partKey].__MW_TEXT_content.entries as Array<{ name: string }>;
-    const before = entries.length;
-    const trimmed = { ...parsed };
-    trimmed.__MW_TEXT_PARTS__[partKey].__MW_TEXT_content.entries = entries.filter((e) => e.name !== 'Number');
-    const trimmedText = JSON.stringify(trimmed, null, 2);
-
-    const edit = new vscode.WorkspaceEdit();
-    edit.replace(uri, new vscode.Range(doc.positionAt(0), doc.positionAt(originalText.length)), trimmedText);
-    const applied = await vscode.workspace.applyEdit(edit);
-    assert.strictEqual(applied, true, 'the source-delete edit applied');
-
-    const after = (JSON.parse(doc.getText()).__MW_TEXT_PARTS__[partKey].__MW_TEXT_content.entries as unknown[]).length;
-    assert.strictEqual(after, before - 1, 'exactly one entry was removed from the source document');
-    assert.ok(doc.isDirty, 'the source document is dirty (its own revertible edit)');
-    assert.ok(
-      vscode.extensions.getExtension('mathworks.simulink-data-explorer')?.isActive,
-      'extension remains active through the cross-document source delete',
     );
   });
 });

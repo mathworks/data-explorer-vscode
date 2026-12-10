@@ -1,104 +1,37 @@
 // Copyright 2026 The MathWorks, Inc.
 //
-// Writable custom editor for COMPRESSED-BINARY (zip/XML) .sldd files. A binary
-// .sldd is an OPC/zip package whose only editable text payload is data/chunk0.xml;
-// all other parts pass through verbatim. The document holds that chunkXml string
-// as its single edit surface plus the pass-through parts. Every table edit is a
-// pure string transform on chunkXml (xmlStructuralEdit), regenerating only the
-// touched entry's <Object> fragment so untouched entries stay byte-identical —
-// the same risk profile as the JSON .sldd table view.
+// Writable custom editor for COMPRESSED-BINARY (zip/XML) .sldd files, on view's binary dictionary
+// engine (data-explorer-view/host `BinaryEngine`; binaryDocument.ts). A binary .sldd is an OPC/zip
+// package whose only editable text payload is data/chunk0.xml; all other parts pass through
+// verbatim. Every table edit is a pure string transform on that chunk, replacing only the touched
+// entry's <Object>…</Object> with what core writes for it, so untouched entries stay byte-identical;
+// undo and redo restore the chunk text and rebuild the entries they change from it.
 //
-// Unlike SlddTextEditorProvider (backed by a native TextDocument), this is a
-// CustomEditorProvider: it owns its own edit stack via onDidChangeCustomDocument,
-// and re-zips on save. The save gate re-parses chunkXml before writing, so a
-// serializer bug becomes a failed save, never a corrupted file.
+// The save gate is the engine's, and a refusal leaves the file on disk untouched: it re-reads the
+// chunk and refuses one that does not read back, and it holds the chunk to the chunk as last read or
+// saved, entry by entry (core's binarySaveGate): an entry no edit changed must be its bytes, and an
+// edited one must keep every part the edit did not change.
 //
-// The model is registered in the global DataModel singleton under a srcId that
-// PREFIXES the URI, so it never collides with the read-only BinaryEditorProvider's
-// cached model of the same file.
+// What stays here is VS Code's end of each of the engine's hooks and what is this extension's own:
+// the file on disk (its stamp, a save conflict, the watcher), the save's sequence (saveSettled),
+// the hot-exit backup, the hand-back of a JSON .sldd to the default view, the webview, and the
+// messages every table answers alike. Each panel is one of the engine's tables, posted as this editor
+// has always posted it (engineTable.ts).
 import * as vscode from 'vscode';
-import { unzipSync, zipSync } from 'fflate';
+import { answerMatrixRequest, type BinarySave } from 'data-explorer-view/host';
 import { renderTableWebview } from './webviewHtml.js';
-import { buildEntryRows, clipMarkKey, splitClipMarkKey, COLUMNS, COLUMN_LABELS, COLUMN_GROUPS, type ClipMark } from './rowBuilder.js';
-import { rowPlannerFor } from './rowPlanner.js';
-import { LAZY_ROW_BUDGET, lazyRowsBanner } from './lazyRows.js';
-import { answerChildRequest } from './childRequest.js';
-import { sectionRules } from './sectionRules.js';
-// DATA_PART_XML is core's name for the one zip member holding the entries, and the four
-// sites below are three roles of one rule: two lookups, the exclusion in
-// `passThroughParts`, and the re-insert in `writeTo`. Drift between them does not throw —
-// see `passThroughParts` — so they take the name core's own reader looks up.
-import {
-  serializeEntryToXml,
-  DataModel,
-  DATA_PART_XML,
-  findEntryObjectSpan,
-  entrySelectorOf,
-  planDeletion,
-  type ParseWarning,
-} from 'data-explorer-core';
-// Never parseBinarySlddParts directly: readSlddParts is the same read plus the rule
-// that a dictionary this host could not read is not passed on as an empty one, which
-// the reader itself no longer enforces (it recovers and warns instead).
-import { readSlddParts } from './slddContent.js';
 import { isZipBytes } from './slddFormat.js';
-import { sourceWarnings, warningBanner } from './parseWarnings.js';
-import { postOrReport } from './postPayload.js';
-import {
-  findOwningEntry,
-  resolveSectionForPaste,
-  sectionByName,
-  buildDragSnapshot,
-  reselectAfterRemoval,
-} from './structuralEdit.js';
-import { copyEntriesToClipboard } from './clipboardAction.js';
-import { captureBaseline, computeModified, isEntryModified, clearBaseline } from './slddBaseline.js';
-import {
-  deleteEntryXml,
-  deleteChildXml,
-  deleteChildrenXml,
-  addChildXml,
-  addNewEntryXml,
-  pasteEntriesXml,
-  deleteEntriesByNameXml,
-  type StructuralResult,
-} from './xmlStructuralEdit.js';
-import { catalogRenameOf, scXmlRenamePatch, type ScPartPatch } from './scRename.js';
-import {
-  applyEntryOps,
-  entryRecord,
-  findEntryByName,
-  findEntryBySelector,
-  insertOp,
-  mutateEntry,
-  opsOfPastedEntries,
-  patchOfPairs,
-  removeOp,
-  replaceOp,
-  type AppliedOp,
-  type EntryOp,
-  type EntryOpPair,
-  type EntryPatch,
-} from './entryOps.js';
-import { buildSectionRowId } from '../common/sectionRowId.js';
-import { getClipboard, clearClipboard, clipboardState } from './clipboard.js';
-import { setDrag, getDrag, clearDrag } from './dragState.js';
-import {
-  registerWebview,
-  unregisterWebview,
-  registerAddGalleryView,
-  unregisterAddGalleryView,
-  registerSourceDeleter,
-  unregisterSourceDeleter,
-  broadcastClipboardState,
-  broadcastDragState,
-  deleteFromSource,
-} from './editorHub.js';
-import { basename } from '../common/pathUtil.js';
+import { registerAddGalleryView, unregisterAddGalleryView } from './editorHub.js';
 import { wireNavigateSelect, drainNavigateSelect } from './navigate.js';
-import { answerMatrixRequest } from './matrixRequest.js';
-import { binaryEditSrcId } from '../common/srcId.js';
 import type { TableToHostMessage } from '../common/protocol.js';
+import { dispatchCommon, type CommonHandlers } from './tableDispatch.js';
+import { OVERWRITE, REVERT, type DiskStamp } from './diskConflict.js';
+import { saveSettled } from './settledSave.js';
+import { followDisk, readForOpen, readStamped, refuseIfChangedOnDisk, unfinishedSave, watchDisk, writeUserFile } from './diskFollow.js';
+import { backupId } from './backupId.js';
+import { sameFile } from './safeWrite.js';
+import { binaryRows, engineTable } from './engineTable.js';
+import { BinarySlddDocument } from './binaryDocument.js';
 
 // viewType of the default byte-backed view (BinaryEditorProvider), which owns the rule
 // that picks an editor from a .sldd's bytes. A constant here rather than an import,
@@ -106,234 +39,10 @@ import type { TableToHostMessage } from '../common/protocol.js';
 // provider's viewType out as a constant of its own.
 const BINARY_VIEW_TYPE = 'dataExplorer.binaryView';
 
-/**
- * One open view of a document: the two ways the document can ask it to repaint.
- *
- * A document can have several views — "Split Editor" resolves a second webview panel
- * against the SAME document — and they share one model, so a change is applied to the
- * model once at document scope and then painted once per view. That is why this is an
- * interface rather than the single repaint callback it replaces: a document with two
- * panels used to keep only the last one's, so an undo repainted one panel and left the
- * other showing pre-undo rows (and closing either panel left undo repainting nothing
- * at all).
- */
-interface DocumentView {
-  /**
-   * Repaint every row.
-   *
-   * `from` says where the tree comes from. `'chunk'` (the default) re-registers the source
-   * from chunkXml, which is what every caller that swapped the text under the model needs —
-   * the wide fallback exists precisely because the model may not match the text any more.
-   * `'registered'` paints the source the session already holds, for the one caller that has
-   * just registered a tree built from that same chunkXml itself (a save) and would
-   * otherwise pay a whole second parse to produce the same tree.
-   */
-  repaintAll(from?: ModelSource): void;
-  /** Repaint just the rows the applied ops touched. */
-  repaintOps(applied: AppliedOp[]): void;
-}
-
-/** Where a wide repaint gets its tree — see `DocumentView.repaintAll`. */
-type ModelSource = 'chunk' | 'registered';
-
-/**
- * One read of a document's `data/chunk0.xml`, kept so it is not read twice.
- *
- * All three fields travel together on purpose:
- *
- *  - `warnings` is the sink core's parse filled, and `DataModel.addDataSource` appends the
- *    node layer's findings to the SAME array. Handing the content on without its sink
- *    would register a source that reports only half of what reading the file found.
- *  - `chunkXml` is the exact payload this was read from, so a later reuse can check that
- *    it is still the document's payload. A save awaits its `writeFile`, and the webview
- *    can land an edit on that await — reusing a read of the pre-edit text after that
- *    happened would register a model the text no longer matches.
- */
-interface ParsedChunk {
-  chunkXml: string;
-  content: Record<string, unknown>;
-  warnings: ParseWarning[];
-}
-
-/**
- * The zip members a document carries through untouched: every member except the one its
- * entries live in, which this editor holds as `chunkXml` and re-inserts on save.
- *
- * One function for the two reads that need it — the one that OPENS a document and the one
- * that REPLACES an open one — because the exclusion is a single rule, and a second copy of
- * it that missed would not throw.
- *
- * What it would cost is worth stating precisely, because it is NOT correctness today and a
- * comment claiming otherwise invites someone to "prove" it with a test that cannot exist.
- * Measured against the pinned core: a bag that still held the data member would be ignored
- * by `readSlddParts` (`parseBinarySlddParts` reads only `metadata/mwcoreProperties.xml` and
- * the System Composer part out of that bag) and then overwritten by `writeTo`, which
- * re-inserts the member from `chunkXml` after spreading the bag. So the saved package would
- * be byte-identical.
- *
- * The cost is memory: a second copy of the whole payload held for the lifetime of every open
- * document, which on the 47.8 MB dictionary this editor exists for is 47.8 MB of duplicate.
- * And it is a correctness cost the moment core starts reading the data member out of the bag
- * it is handed — which is why the exclusion stays, and why the test that pins it asserts the
- * BAG (integration: `binarySlddEdit.test.ts`) rather than the saved bytes, which cannot tell.
- */
-function passThroughParts(zip: Record<string, Uint8Array>): Record<string, Uint8Array> {
-  const parts: Record<string, Uint8Array> = {};
-  for (const [member, data] of Object.entries(zip)) if (member !== DATA_PART_XML) parts[member] = data;
-  return parts;
-}
-
-class BinarySlddDocument implements vscode.CustomDocument {
-  chunkXml: string;
-  readonly zipMeta: Record<string, Uint8Array>;
-  private readonly _onDidChange = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<BinarySlddDocument>>();
-  readonly onDidChangeCustomDocument = this._onDidChange.event;
-
-  /** The open views of this document, registered by resolveCustomEditor. */
-  readonly views = new Set<DocumentView>();
-
-  /**
-   * Whether the on-open baseline has been captured. Document-scoped, not per view:
-   * captureBaseline is keyed by URI and OVERWRITES, so a second panel opened after an
-   * edit would re-baseline against the edited content and clear every Modified mark.
-   */
-  baselineCaptured = false;
-
-  /**
-   * Whether the bytes behind this document are not a zip, so this editor is the wrong one
-   * for them — see the misroute guard in `openCustomDocument`. Such a document holds no
-   * content at all; `resolveCustomEditor` hands the file back to the default view and
-   * disposes its panel before anything reads `chunkXml`.
-   */
-  readonly misrouted: boolean;
-
-  constructor(
-    public readonly uri: vscode.Uri,
-    chunkXml: string,
-    zipMeta: Record<string, Uint8Array>,
-    misrouted = false,
-  ) {
-    this.chunkXml = chunkXml;
-    this.zipMeta = zipMeta;
-    this.misrouted = misrouted;
-  }
-
-  // Prefixed, so this editable model never collides with the read-only
-  // BinaryEditorProvider's cached model of the same uri (DataModel is a singleton). The
-  // prefix and its removal live together in common/srcId.ts — a link target core builds out
-  // of this srcId has to be read back as a document, which is what needs the pair to agree.
-  get srcId(): string {
-    return binaryEditSrcId(this.uri.toString());
-  }
-
-  /**
-   * The `meta.path` this document's source is registered with. NOT a display name: the
-   * tree node is named from `srcId` (`SlddNode.parse` takes it as the node's name), the
-   * `source-empty` warning quotes `srcId` too, and this extension's webview never reads
-   * the DTO's `path`. Its one live reader is core's `openSourceNamed`, which is how a
-   * model's `gravity@params.sldd` link finds an already-open dictionary.
-   *
-   * From `uri.path`, which is DECODED, rather than from the srcId, which is not. That
-   * lookup tries the srcId's own basename first, and for this provider the srcId is
-   * `binaryEditSrcId(uri.toString())` — percent-encoded, so a dictionary named `my
-   * params.sldd` is `my%20params.sldd` there and matches nothing a model recorded. The
-   * decoded basename is the only spelling that answers for a file with a space in its
-   * name, which on the paths MATLAB projects live on is the common case, not the corner.
-   *
-   * One getter rather than a `basename(...)` at each registration because this document
-   * is registered from TWO places under the same srcId — `resolveCustomEditor`, for every
-   * paint and mid-transform rebuild, and `reBaseline` after a save — and if they
-   * disagreed, saving would change whether a model's link to this dictionary resolves.
-   */
-  get metaPath(): string {
-    return basename(this.uri.path) || 'document';
-  }
-
-  /**
-   * Push an edit onto VS Code's native undo stack.
-   *
-   * `patch` names the entries each direction changes, so undo and redo can bring the
-   * model and the rows back in step WITHOUT re-parsing. It is optional, and every
-   * caller that cannot state one (or whose snapshot failed) simply omits it: the
-   * direction then repaints the old way, from a re-parse of the text it just restored.
-   * That is the safety property the narrow paths rest on — a missing or wrong patch
-   * costs latency, never correctness.
-   *
-   * `part` is a pass-through zip member this edit also changed — today only the System
-   * Composer catalog, which a rename of an architectural entry has to move because it
-   * lists the entry by name. It travels with the chunk in both directions, and it forces
-   * both of them WIDE: what a catalogued rename changes is how an entry CLASSIFIES, and
-   * only a re-read of the chunk and the parts together derives that. The entry ops would
-   * rebuild it against the catalog the model is holding, which is a step ahead.
-   */
-  pushEdit(label: string, before: string, after: string, patch?: EntryPatch, part?: ScPartPatch): void {
-    this.chunkXml = after;
-    if (part) this.zipMeta[part.member] = part.after;
-    this._onDidChange.fire({
-      document: this,
-      label,
-      undo: () => {
-        this.chunkXml = before;
-        if (part) this.zipMeta[part.member] = part.before;
-        this.applyOps(part ? undefined : patch?.undo);
-      },
-      redo: () => {
-        this.chunkXml = after;
-        if (part) this.zipMeta[part.member] = part.after;
-        this.applyOps(part ? undefined : patch?.redo);
-      },
-    });
-  }
-
-  /**
-   * Replace every pass-through part, for a read that replaced the whole document.
-   *
-   * In place, because `zipMeta` is the object `writeTo` re-zips and `readSlddParts` reads
-   * the catalog out of — handing either of them a different object later is how a revert
-   * ends up writing a chunk from disk beside a part an undone edit patched.
-   */
-  resetParts(zip: Record<string, Uint8Array>): void {
-    for (const member of Object.keys(this.zipMeta)) delete this.zipMeta[member];
-    Object.assign(this.zipMeta, passThroughParts(zip));
-  }
-
-  /**
-   * Bring the model and every view in step with a chunkXml just swapped under them.
-   *
-   * The narrow route needs both halves to succeed — the model ops AND a live model to
-   * apply them to — so anything unexpected falls back to the wide repaint. That is a
-   * complete recovery even from a half-applied op list: repaintAll re-registers the
-   * source from chunkXml, which is already the text this restore intended.
-   */
-  applyOps(ops?: EntryOp[]): void {
-    if (ops && ops.length > 0) {
-      try {
-        const model = DataModel.getDataSource(this.srcId);
-        if (model) {
-          this.repaintOps(applyEntryOps(model, ops));
-          return;
-        }
-      } catch {
-        /* fall through to the wide repaint */
-      }
-    }
-    this.repaintAll();
-  }
-
-  repaintAll(from: ModelSource = 'chunk'): void {
-    // Copied because a repaint can dispose a view (an error path re-registers), and a
-    // Set mutated mid-iteration is how one view's failure silently skips another's.
-    for (const view of [...this.views]) view.repaintAll(from);
-  }
-
-  repaintOps(applied: AppliedOp[]): void {
-    for (const view of [...this.views]) view.repaintOps(applied);
-  }
-
-  dispose(): void {
-    DataModel.removeDataSource(this.srcId);
-    this._onDidChange.dispose();
-  }
+/** One read of the file behind a document, with the stamp it was read under (diskFollow.readStamped). */
+interface DiskRead {
+  stamp: DiskStamp | undefined;
+  bytes: Uint8Array;
 }
 
 export class BinarySlddEditorProvider implements vscode.CustomEditorProvider<BinarySlddDocument> {
@@ -342,11 +51,40 @@ export class BinarySlddEditorProvider implements vscode.CustomEditorProvider<Bin
   // Relay selection to the Property Inspector (wired in extension.ts).
   public onSelect?: (uriString: string, rowIds: string[]) => void;
   // Handle a Usage-column link click (wired in extension.ts).
-  public onNavigate?: (target: string) => void;
+  public onNavigate?: (target: string, referrer?: string) => void;
+  // A document's tree changed: an edit, an undo or a redo, a save, a revert or a reload (wired in
+  // extension.ts, which shows the Property Inspector's node again from the tree, if it is this
+  // document's).
+  public onChanged?: (uriString: string) => void;
 
-  private readonly _onDidChangeCustomDocument =
-    new vscode.EventEmitter<vscode.CustomDocumentEditEvent<BinarySlddDocument>>();
+  // An edit, onto VS Code's stack; or, with no undo and redo, a change VS Code keeps dirty until a
+  // save or a revert (a save that could not finish, settledSave.ts).
+  private readonly _onDidChangeCustomDocument = new vscode.EventEmitter<
+    vscode.CustomDocumentEditEvent<BinarySlddDocument> | vscode.CustomDocumentContentChangeEvent<BinarySlddDocument>
+  >();
   readonly onDidChangeCustomDocument = this._onDidChangeCustomDocument.event;
+
+  /**
+   * Ask the user about a save refused because the file changed on disk, and resolve with
+   * the button they chose. A property so that the integration suite, which cannot click a
+   * notification, can answer for them.
+   *
+   * An error notification, because VS Code shows its own version of this prompt as one.
+   */
+  askSaveConflict: (message: string) => Thenable<string | undefined> = (message) =>
+    vscode.window.showErrorMessage(message, OVERWRITE, REVERT);
+
+  /**
+   * Write the user's file, and answer the stamp the write left (diskFollow.writeUserFile). A
+   * property so that the integration suite can hold a save's write, as a slow disk holds one.
+   */
+  writeUserFile: (uri: vscode.Uri, bytes: Uint8Array) => Promise<DiskStamp | undefined> = writeUserFile;
+
+  /**
+   * Show the user an error: a save that could not finish (settledSave.ts). A property so that the
+   * integration suite can hear it.
+   */
+  showError: (message: string) => void = (message) => void vscode.window.showErrorMessage(message);
 
   constructor(private readonly context: vscode.ExtensionContext) {}
 
@@ -355,13 +93,13 @@ export class BinarySlddEditorProvider implements vscode.CustomEditorProvider<Bin
     openContext: vscode.CustomDocumentOpenContext,
     _token: vscode.CancellationToken,
   ): Promise<BinarySlddDocument> {
-    const source = openContext.backupId ? vscode.Uri.parse(openContext.backupId) : uri;
-    const bytes = await vscode.workspace.fs.readFile(source);
+    // A hot-exit backup is a whole .sldd (backupCustomDocument), so a restore opens it as the
+    // document, held to the stamp the backup recorded; otherwise the file's own, taken before the
+    // read (diskFollow.readForOpen, the MAT-file editor's too).
+    const { stamp, bytes } = await readForOpen(uri, openContext.backupId);
     // A custom editor's selector is a filename glob, and the two .sldd formats are not
     // distinguishable by name — so "Reopen Editor With…" offers THIS view for every
-    // *.sldd, including a JSON one, which has nothing for `unzipSync` to read. That
-    // unzip used to throw here, before any panel existed, which the user saw as
-    // "invalid zip data" on a file the default view opens perfectly well.
+    // *.sldd, including a JSON one, which has nothing to unzip.
     //
     // Answer it the way the default view answers the mirror case, by handing the file
     // back rather than by classifying it here: `resolveCustomEditor` reopens it with
@@ -370,17 +108,27 @@ export class BinarySlddEditorProvider implements vscode.CustomEditorProvider<Bin
     // the over-the-sync-limit dictionary wrong — the default view keeps that one
     // read-only, because the text-backed table cannot resolve it at all.
     //
-    // Restoring a hot-exit backup reaches here too, and `writeTo` always writes a zip,
-    // so a backup takes the normal path.
-    if (!isZipBytes(bytes)) return new BinarySlddDocument(uri, '', {}, true);
-    const zip = unzipSync(bytes);
-    const chunk = zip[DATA_PART_XML];
-    if (!chunk) throw new Error(`Missing ${DATA_PART_XML} in binary SLDD`);
-    const chunkXml = new TextDecoder().decode(chunk);
-    const doc = new BinarySlddDocument(uri, chunkXml, passThroughParts(zip));
+    // Restoring a hot-exit backup reaches here too, and a backup is always a zip, so it takes
+    // the normal path.
+    if (!isZipBytes(bytes)) return new BinarySlddDocument(uri, null, false, () => {});
+    // A zip with no dictionary in it throws here, as it always has: no document is opened.
+    const doc = new BinarySlddDocument(uri, bytes, !!openContext.backupId, () => this.onChanged?.(uri.toString()));
+    doc.stamp = stamp;
     // Relay the document's edit events to the provider-level emitter VS Code listens on.
     doc.onDidChangeCustomDocument((e) => this._onDidChangeCustomDocument.fire(e));
+    doc.track(this.watchDisk(doc));
     return doc;
+  }
+
+  /**
+   * Follow the file on disk, the way VS Code follows a text file it has open (diskFollow.ts,
+   * shared with the MAT-file editor): reload a clean document from what the disk now holds,
+   * as a revert does, and leave unsaved edits alone. Bytes that are no dictionary change nothing.
+   */
+  private watchDisk(document: BinarySlddDocument): vscode.Disposable {
+    return watchDisk(document, () =>
+      followDisk(document, () => readStamped(document.uri), (read: DiskRead) => document.replace(read.stamp, read.bytes)),
+    );
   }
 
   async resolveCustomEditor(
@@ -404,942 +152,153 @@ export class BinarySlddEditorProvider implements vscode.CustomEditorProvider<Bin
     const uriString = document.uri.toString();
     const name = document.metaPath;
 
-    // Which builder plans this file's rows AND answers a fetch for them (rowPlanner.ts).
-    // Planning an editable view is admissible for the reasons set out in
-    // SlddTextEditorProvider: the names are all delivered, each entry's rows stay one
-    // contiguous run for the splice, and an edit resolves through the model, not the rows.
-    const planner = rowPlannerFor(name);
-
-    // Register `xml` as this document's source and answer the tree. Every rebuild in
-    // this provider goes through here — paint, the two mid-transform rebuilds — so
-    // that a source registered halfway through a cut/paste is the same shape as the
-    // one paint builds, warnings included. The sink is threaded rather than left to
-    // default because the two halves of the read report separately: the zip parser
-    // fills this array, then SlddNode.parse appends to the same one, and a fresh list
-    // at the second step would drop everything the first found.
-    const registerModel = (xml: string) => {
-      DataModel.removeDataSource(document.srcId);
-      const warnings: ParseWarning[] = [];
-      const content = readSlddParts(xml, document.zipMeta, warnings);
-      return DataModel.addDataSource(document.srcId, content, { path: name }, warnings);
-    };
-    // Rebuild the model from the live chunkXml (+ pass-through parts).
-    const buildModel = () => registerModel(document.chunkXml);
-    // The model as it already stands, WITHOUT re-parsing — what every edit should
-    // start from.
-    //
-    // At rest the registered source describes exactly document.chunkXml. The only
-    // things that change chunkXml are pushEdit and revertCustomDocument, and each of
-    // them either changes the model to match (an edit mutates it in place or applies
-    // entry ops; see entryOps.ts) or re-registers it wholesale (the wide repaint).
-    // Nothing can handle a message in between: every one of those stretches is
-    // synchronous up to the repaint.
-    //
-    // Re-parsing here instead is what made an edit cost seconds: on a real customer
-    // dictionary (75 MB of data/chunk0.xml, 31k entries) fast-xml-parser alone takes
-    // ~3s, and applyEdit paid it once before touching the model and post() paid it
-    // again afterwards to rebuild a tree that was already correct.
-    const liveModel = () => (DataModel as any).getDataSource?.(document.srcId) ?? buildModel();
-    // Every path that takes the entry-scoped repaint mutates through entryOps.mutateEntry —
-    // shared with the JSON provider so that "an edit that keeps its model repairs the node
-    // index" is one rule rather than a habit each provider keeps separately. The paths that
-    // fall back to post() do not need it: post() re-registers, which is the same repair at
-    // whole-source scope. See entryOps.ts for why it is an obligation and not bookkeeping.
-    const findNode = (rowId: string): any => {
-      const found = (DataModel as any).findNodeById?.(rowId);
-      return found ?? null;
-    };
-
-    // The clipboard mark this document's rows should carry, if any. Shared by the
-    // full and entry-scoped repaints so a cut/copied entry renders its affordance
-    // the same way whichever one painted it.
-    // Every entry the clipboard holds carries the mark, each keyed by its OWN source
-    // section: a multi-row cut can span sections, so one shared section would dim the
-    // wrong rows.
-    const clipMarkOfDoc = (): ClipMark | undefined => {
-      const clip = getClipboard();
-      if (!clip || clip.sourceDocUri !== uriString) return undefined;
-      const keys = new Set<string>();
-      for (const it of clip.items) {
-        const name = it.payload.name;
-        if (typeof name === 'string' && name) keys.add(clipMarkKey(it.sourceSection, name));
-      }
-      return keys.size ? { keys, mode: clip.mode } : undefined;
-    };
-
-    const post = (from: ModelSource = 'chunk') => {
-      try {
-        // 'registered' is only ever passed by a caller that has just registered a tree
-        // built from this document's chunkXml (see saveCustomDocument); liveModel falls
-        // back to building one if the source is somehow gone, so this cannot paint from
-        // nothing.
-        const node = from === 'registered' ? liveModel() : buildModel();
-        if (!document.baselineCaptured) {
-          captureBaseline(uriString, node);
-          document.baselineCaptured = true;
-        }
-        const modified = computeModified(uriString, node);
-        const clipMark = clipMarkOfDoc();
-        const planned = planner.payload(node, LAZY_ROW_BUDGET, { modifiedNames: modified, clipMark });
-        const rows = planned.rows;
-        // Through postOrReport, and NOT awaited: the postMessage itself (and the
-        // serialization that can fail in it) still happens in this synchronous run, so
-        // the paint is as prompt as it was; only the error report is deferred. Without
-        // it, a payload too large for the webview RPC rejects where the catch below
-        // cannot see it and the table waits on its spinner for ever. Not capped, unlike
-        // the read-only view: these rows are editable — see SlddTextEditorProvider.
-        void postOrReport(
-          webview,
-          {
-            type: 'setRows',
-            docUri: uriString,
-            rows,
-            columns: COLUMNS,
-            columnLabels: COLUMN_LABELS,
-            columnGroups: COLUMN_GROUPS,
-            editable: true,
-            // What the read of this dictionary could not read, and what the plan held
-            // back. Rebuilt with the model on every repaint rather than captured on open,
-            // because an edit rewrites chunkXml and the answer is about the chunk as it
-            // stands — a warning that outlived the part it was about would be worse than
-            // none.
-            warnings: lazyRowsBanner(planned.plan, warningBanner(sourceWarnings(node))),
-          },
-          name,
-        );
-        webview.postMessage({ type: 'sectionRules', docUri: uriString, rules: sectionRules(node) });
-        webview.postMessage({ type: 'clipboardState', ...clipboardState() });
-        paintedMark = clipMarkOfDoc();
-        drainNavigateSelect(webview, uriString);
-      } catch (err) {
-        webview.postMessage({ type: 'error', message: `Failed to parse ${name}: ${(err as Error).message}` });
-      }
-    };
-
-    // One entry's rows, stamped the way buildRows would stamp them.
-    //
-    // The per-entry form of the two whole-model passes post() runs: the baseline diff
-    // and the clipboard mark. Both are asked about ONE entry here — computeModified
-    // would serialize all 31,000 of them to answer about one — and both must answer the
-    // same as the wide path, or a "Modified" dot or a cut affordance would appear and
-    // disappear depending on which repaint the user happened to trigger.
-    const entryRows = (entry: any, section: any): any[] => {
-      // A set rather than a boolean keeps buildEntryRows' existing contract, which also
-      // lets it CLEAR a stale mark — see the Status comment in rowBuilder.
-      const modified = new Set<string>();
-      if (isEntryModified(uriString, entry)) modified.add(entry.name);
-      // Planned to the same budget the payload used, so a repaint of one huge entry
-      // cannot post more than the RPC carries — see the note at the sibling call site in
-      // SlddTextEditorProvider.
-      return buildEntryRows(entry, section.name, modified, clipMarkOfDoc(), undefined, LAZY_ROW_BUDGET);
-    };
-
-    /**
-     * Repaint only the rows the applied ops touched.
-     *
-     * The fast path, and the reason an edit and its undo are milliseconds instead of
-     * seconds. It rebuilds nothing but the affected entries' subtrees — from the model
-     * that is already correct — and sends only those rows, which the webview splices
-     * over the runs it already holds. No re-parse, no 130k-row rebuild, no 67 MB
-     * postMessage.
-     *
-     * The row ids in an op are the ones the TABLE spells, which on a rename is the
-     * entry's OLD id: the splice has to find the run that is on screen, not the one
-     * that will be. See AppliedOp.
-     *
-     * Any surprise here — an entry that ended up detached, a row build that throws —
-     * falls back to the wide repaint, which builds these same rows by the other path.
-     */
-    const repaintOps = (applied: AppliedOp[]) => {
-      try {
-        for (const op of applied) {
-          if (op.kind === 'remove') {
-            // An empty replacement IS the removal — see spliceEntryRows.
-            webview.postMessage({ type: 'updateEntryRows', entryRowId: op.entryRowId, rows: [] });
-            continue;
-          }
-          const section = op.entry?.parent;
-          if (!section) throw new Error(`"${op.entry?.name}" is not in a section.`);
-          const rows = entryRows(op.entry, section);
-          if (op.kind === 'replace') {
-            webview.postMessage({ type: 'updateEntryRows', entryRowId: op.entryRowId, rows });
-          } else {
-            webview.postMessage({
-              type: 'insertEntryRows',
-              sectionRowId: buildSectionRowId(section.name),
-              beforeRowId: op.beforeRowId,
-              rows,
-            });
-          }
-        }
-      } catch (err) {
-        // The model change already landed, so the table must not be left showing the
-        // rows from before it. Repaint wide, then say so — after, because the repaint
-        // clears the banner the message writes.
-        post();
-        webview.postMessage({ type: 'error', message: `Failed to update the row: ${(err as Error).message}` });
-      }
-    };
-
-    // Repaint ONE entry, the shape every within-entry edit takes.
-    const postEntry = (entry: any, entryRowId: string) => repaintOps([{ kind: 'replace', entryRowId, entry }]);
-
-    /**
-     * The clipboard mark this view has already painted, and the narrow repaint that
-     * keeps it current.
-     *
-     * A cut or copy makes no document edit, yet the source row must gain or lose its
-     * affordance, so the hub asks every open table to repaint on every clipboard
-     * broadcast — and "repaint" used to mean the whole table, which made a copy in ANY
-     * open .sldd cost this document a full re-parse. Only the entries the two marks
-     * name can be affected: the ones the clipboard just took and the ones it held
-     * before. A broadcast that changes neither (the usual case — the mark belongs to
-     * another document) now costs nothing at all.
-     *
-     * An affected entry that is no longer in the model is skipped rather than repainted
-     * wide: its rows are already gone (a cut+paste moves the very entry that held the
-     * mark), so there is nothing left to un-dim.
-     */
-    let paintedMark: ClipMark | undefined;
-    // Order-independent: the same entries marked in a different order is the SAME mark,
-    // and repainting for it would be a repaint the user's rows do not need.
-    const markKey = (mark?: ClipMark): string =>
-      mark ? JSON.stringify([mark.mode, [...mark.keys].sort()]) : '';
-    const repaintClipMark = () => {
-      const next = clipMarkOfDoc();
-      if (markKey(paintedMark) === markKey(next)) return;
-      // Every entry either mark names: the ones losing the affordance and the ones
-      // gaining it. A key present in both yields one repaint (the `seen` guard below),
-      // as does a copy re-taken as a cut.
-      const affected = new Set<string>([...(paintedMark?.keys ?? []), ...(next?.keys ?? [])]);
-      paintedMark = next;
-      const model = liveModel();
-      const ops: AppliedOp[] = [];
-      const seen = new Set<string>();
-      for (const key of affected) {
-        const { section, name } = splitClipMarkKey(key);
-        const entry = findEntryByName(model, section, name);
-        if (!entry || seen.has(entry.id)) continue;
-        seen.add(entry.id);
-        ops.push({ kind: 'replace', entryRowId: entry.id, entry });
-      }
-      if (ops.length > 0) repaintOps(ops);
-    };
-
-    const view: DocumentView = { repaintAll: post, repaintOps };
-    document.views.add(view);
-
-    /**
-     * Run a patch/op-list builder, or give up.
-     *
-     * Every op list is a best effort: serializing an entry, or naming the one an op
-     * addresses, can fail in ways that must not fail the EDIT — the text transform has
-     * already succeeded by then, and an undo that repaints wide is merely slow. So a
-     * builder that throws or gives up yields nothing, and that edit takes the old wide
-     * path in both directions.
-     */
-    const attempt = <T>(build: () => T | undefined): T | undefined => {
-      try {
-        return build();
-      } catch {
-        return undefined;
-      }
-    };
-
-    // Register with the cross-provider hub so clipboard/drag state broadcasts
-    // from ANY .sldd table (JSON or binary) reach this webview, and so a
-    // cross-document move whose SOURCE is this binary .sldd can complete its
-    // source-delete via a format-appropriate edit (an in-memory chunkXml splice
-    // pushed onto this document's own undo stack, then a repaint).
-    registerWebview(webview, repaintClipMark);
-    // And so the Add-gallery keybinding, which has no view of its own to act on, can open
-    // this one's gallery when this is the panel the user is looking at.
-    registerAddGalleryView(webviewPanel, () => void webview.postMessage({ type: 'openAddGallery' }));
-    registerSourceDeleter(uriString, (targets) => {
-      const before = document.chunkXml;
-      const after = deleteEntriesByNameXml(before, targets);
-      if (after === before) return;
-      // The model half of the delete, narrowly when every target resolves to exactly
-      // one live entry. Deliberately keyed on the SAME targets the text splice used, so
-      // the two halves cannot remove different entries.
-      const patch = attempt<EntryPatch>(() => {
-        const model = liveModel();
-        const entries = targets.map((t) => findEntryBySelector(model, t));
-        if (entries.some((e) => !e)) return undefined;
-        return {
-          // Reversed, because undo applies the inverses in reverse order — see
-          // applyEntryOps.
-          undo: entries.map((e) => insertOp(e)).reverse(),
-          redo: entries.map((e) => removeOp(e.id)),
-        };
-      });
-      document.pushEdit('Move (remove source)', before, after, patch);
-      // Applied through the document (not directly) so the model change happens once
-      // and every view of it repaints — this deleter runs on behalf of ANOTHER
-      // document's drop, so the view it belongs to is not the one being interacted with.
-      document.applyOps(patch?.redo);
+    const table = document.engine.view();
+    // Posted as this editor's post() posted a paint: the rows, then in the same run what follows
+    // them, then the Usage link's selection to drain.
+    const panel = engineTable(table, webview, {
+      name,
+      awaitRows: false,
+      readyOpens: false,
+      setRows: binaryRows,
+      afterPaint: () => drainNavigateSelect(webview, uriString),
     });
 
-    /**
-     * A structural transform WITHIN one entry: add a nested child, delete one.
-     *
-     * Always entry-scoped, even when the target row IS the entry (a top-level Bus
-     * gaining an element): a nested child is a row inside the entry's run, so the whole
-     * entry's rows are rebuilt and nothing else in the table moves. Deleting the ENTRY
-     * itself is the other shape — see applyDeleteEntry.
-     *
-     * Both directions of the undo are a `replace` of that one entry, from a record
-     * snapshotted on either side of the transform. That is what makes an undo cost the
-     * same as the edit: the entry is rebuilt from its own serialized state instead of
-     * the dictionary being re-parsed to recover it.
-     */
-    const applyStructural = (
-      rowId: string,
-      transform: (xml: string, node: any) => StructuralResult,
-      label: string,
-    ) => {
-      liveModel();
-      const node = findNode(rowId);
-      if (!node) {
-        webview.postMessage({ type: 'error', message: 'Could not locate the item in the model.' });
-        return;
-      }
-      const entry = findOwningEntry(node);
-      if (!entry) {
-        webview.postMessage({ type: 'error', message: 'Could not locate the owning entry in the model.' });
-        return;
-      }
-      // Snapshot before the transform, which mutates the model: the entry's pre-edit
-      // state is the whole undo, and its id is what the table still shows.
-      const entryRowId = entry.id;
-      const undoOps = attempt(() => [replaceOp(entry, entryRowId)]);
-      try {
-        const before = document.chunkXml;
-        // Through mutateEntry: these transforms mutate the model (addChildToModel /
-        // removeChildFromModel) before they splice the text, and the repaint that follows
-        // skips the re-parse that used to repair the node index.
-        const { newText, selectId } = mutateEntry(entry, () => transform(before, node));
-        const redoOps = attempt(() => [replaceOp(entry, entryRowId)]);
-        document.pushEdit(label, before, newText, undoOps && redoOps ? { undo: undoOps, redo: redoOps } : undefined);
-        document.repaintOps([{ kind: 'replace', entryRowId, entry }]);
-        if (selectId) webview.postMessage({ type: 'selectRows', rowIds: [selectId] });
-      } catch (err) {
-        // These transforms mutate the model BEFORE they splice the text
-        // (removeChildFromModel / addChildToModel), so a transform that throws half-way
-        // leaves a model that no longer matches chunkXml. The edit path now trusts that
-        // model instead of re-deriving it, so the mismatch has to be undone here rather
-        // than waiting for the next repaint to paper over it. First, because the repaint
-        // clears the error banner the message writes.
-        document.repaintAll();
-        webview.postMessage({ type: 'error', message: `Failed to apply edit: ${(err as Error).message}` });
-      }
+    // The messages every table view answers alike (tableDispatch.ts), keyed by message type.
+    const common: CommonHandlers = {
+      ready: () => panel.ready(),
+      select: (rowIds) => this.onSelect?.(uriString, rowIds),
+      navigate: (target) => this.onNavigate?.(target, uriString),
+      // A Variable Editor panel is opening: send its cells. One shared answer for all four
+      // webview hosts — see matrixRequest.ts.
+      requestMatrix: (nodeId) => answerMatrixRequest(webview, uriString, nodeId),
+      // A Value editor is opening on a summary: its whole text, read off the live tree.
+      requestEditText: (rowId) => table.requestEditText?.(rowId),
+      // A row the payload deferred is being opened: the rows under it, unfilled and unstamped, as
+      // its siblings are.
+      requestChildren: (nodeId) => panel.children(nodeId),
+      undo: () => void vscode.commands.executeCommand('undo'),
+      redo: () => void vscode.commands.executeCommand('redo'),
     };
 
-    /**
-     * Delete a whole top-level entry.
-     *
-     * The one structural edit that changes WHICH entries the dictionary has, so it is
-     * the one that cannot be a `replace`: forward it is a remove, and its undo is an
-     * insert of the record at the position it came from. That position matters — undo
-     * restores the text with the entry back in its original place in the XML entry list,
-     * and a re-parse of that text would order it there, so the model has to agree.
-     *
-     * deleteEntryXml is a text-only splice by design (it leaves the entry in the model,
-     * which used to catch up by being re-parsed), so the model half is an op here.
-     */
-    const applyDeleteEntry = (entry: any) => {
-      const entryRowId = entry.id;
-      // Both lists are read while the entry is still attached: insertOp needs its
-      // section and index, and both need its serialized state.
-      const patch = attempt(() => ({ undo: [insertOp(entry)], redo: [removeOp(entryRowId)] }));
-      try {
-        const before = document.chunkXml;
-        // Before the model op: deleteEntryXml picks the row to select next from the
-        // entry's siblings, and the entry has to still be among them.
-        const { newText, selectId } = deleteEntryXml(before, entry);
-        const applied = applyEntryOps(liveModel(), [removeOp(entryRowId)]);
-        document.pushEdit('Delete', before, newText, patch);
-        document.repaintOps(applied);
-        if (selectId) webview.postMessage({ type: 'selectRows', rowIds: [selectId] });
-      } catch (err) {
-        // Nothing was pushed, so chunkXml is untouched; the model may not be. Rebuild
-        // from the text, which is the state the user still has.
-        document.repaintAll();
-        webview.postMessage({ type: 'error', message: `Failed to apply edit: ${(err as Error).message}` });
-      }
-    };
-
-    /**
-     * Delete SEVERAL rows as ONE edit.
-     *
-     * Delete acts on ROWS (see webview/operands.ts), so its operands can mix whole entries
-     * with nested children of other entries. This format's undo stack is this document's
-     * own and steps by pushEdit, so the whole gesture is ONE push: one `after` string built
-     * by folding every removal, and one op list describing all of them. applyDrop already
-     * has this shape for N payloads — deliberately, because a drop IS a paste and a delete
-     * of the same N.
-     *
-     * READ THE MODEL FIRST, for the reason the JSON path does: a removal takes its node out
-     * of the tree, so the selectors the splice needs, the row to select afterwards, and the
-     * records the ops carry are all read while the nodes are still attached. A child group's
-     * UNDO record in particular has to be captured before its children go — after, it would
-     * describe the entry the delete produced, and undo would restore the deletion.
-     */
-    const applyDeleteMany = (rowIds: readonly string[]) => {
-      const model = liveModel();
-      const plan = planDeletion(rowIds, (rowId) => findNode(rowId));
-      if (!plan.entries.length && !plan.childGroups.length) {
-        webview.postMessage({ type: 'error', message: 'Could not locate the items in the model.' });
-        return;
-      }
-      // Read off the live tree, before anything leaves it.
-      const selectors = plan.entries.map((entry) => entrySelectorOf(entry));
-      const entryPairs = attempt<EntryOpPair[]>(() =>
-        plan.entries.map((entry) => ({ redo: removeOp(entry.id), undo: insertOp(entry) })),
-      );
-      const doomed = new Set<any>(plan.entries);
-      const lastEntry = plan.entries[plan.entries.length - 1];
-      const entrySelectId = lastEntry
-        ? reselectAfterRemoval(
-            ((lastEntry.parent?.children ?? []) as any[]).filter((e) => e === lastEntry || !doomed.has(e)),
-            lastEntry,
-            buildSectionRowId(lastEntry.parent?.name ?? ''),
-          )
-        : null;
-
-      try {
-        const before = document.chunkXml;
-        let working = before;
-        const childPairs: EntryOpPair[] = [];
-        const applied: AppliedOp[] = [];
-        let childSelectId: string | null = null;
-        for (const group of plan.childGroups) {
-          // Before the removal: this record is what an undo restores.
-          const undoOp = attempt(() => replaceOp(group.entry, group.entry.id));
-          const result = mutateEntry(group.entry, () => deleteChildrenXml(working, group.children));
-          working = result.newText;
-          childSelectId = result.selectId ?? childSelectId;
-          const redoOp = attempt(() => replaceOp(group.entry, group.entry.id));
-          if (undoOp && redoOp) childPairs.push({ redo: redoOp, undo: undoOp });
-          applied.push({ kind: 'replace', entryRowId: group.entry.id, entry: group.entry });
-        }
-        working = deleteEntriesByNameXml(working, selectors);
-
-        // The op list is all-or-nothing: a group whose record would not serialize left no
-        // pair, and a patch missing one op would restore a partial state. No patch means
-        // both directions repaint wide, which is merely slow (see `attempt`).
-        const complete = !!entryPairs && childPairs.length === plan.childGroups.length;
-        const patch = complete ? patchOfPairs([...childPairs, ...entryPairs]) : undefined;
-
-        applied.push(...applyEntryOps(model, (entryPairs ?? []).map((p) => p.redo)));
-        document.pushEdit('Delete', before, working, patch);
-        document.repaintOps(applied);
-        const landing = entrySelectId ?? childSelectId;
-        if (landing) webview.postMessage({ type: 'selectRows', rowIds: [landing] });
-      } catch (err) {
-        // Nothing was pushed, so chunkXml is untouched; the model may not be — the child
-        // removals happen before the splice. Rebuild from the text, then say so (the
-        // repaint clears the banner, so it goes first).
-        document.repaintAll();
-        webview.postMessage({ type: 'error', message: `Failed to apply edit: ${(err as Error).message}` });
-      }
-    };
-
-    /**
-     * Delete whichever rows the gesture named.
-     *
-     * One row keeps the two shapes it already had — a child leaving is a `replace` of its
-     * owning entry, an entry leaving is a `remove` — because they are cheaper and
-     * better-tested than the fold, and because a single delete is the common case.
-     */
-    const applyDelete = (rowIds: readonly string[]) => {
-      if (rowIds.length !== 1) {
-        applyDeleteMany(rowIds);
-        return;
-      }
-      liveModel();
-      const node = findNode(rowIds[0]);
-      if (!node) {
-        webview.postMessage({ type: 'error', message: 'Could not locate the item in the model.' });
-        return;
-      }
-      if (node.isEntry) applyDeleteEntry(node);
-      else applyStructural(rowIds[0], (xml, n) => deleteChildXml(xml, n), 'Delete');
-    };
-
-    // Value edit / rename: mutate node, reserialize its owning entry, splice.
-    const applyEdit = (msg: { rowId: string; columnId: string; oldValue: string; newValue: string }) => {
-      try {
-        liveModel();
-        const node = findNode(msg.rowId);
-        if (!node) {
-          webview.postMessage({ type: 'error', message: 'Could not locate the edited item in the model.' });
-          return;
-        }
-        const entry = findOwningEntry(node);
-        if (!entry) {
-          webview.postMessage({ type: 'error', message: 'Could not locate the owning entry in the model.' });
-          return;
-        }
-        // Snapshot the entry's identity BEFORE the mutation, twice over, because a
-        // rename moves both halves of it. `entrySelectorForLookup` is the entry as the
-        // XML still spells it (the span lookup must find the old text; the uuid half
-        // also keeps it off a same-named entry in another namespace), and `entryRowId`
-        // is the id the TABLE still spells it under (the row splice must find the run
-        // that is on screen, not the one that will be).
-        const entrySelectorForLookup = entrySelectorOf(entry);
-        const entryRowId = entry.id;
-        // Third thing read before the mutation: the rename to carry into the System Composer
-        // catalog, which names the entry as the file still does. Null for all but a rename of
-        // a catalogued architectural entry.
-        const catalogRename = catalogRenameOf(msg.columnId, msg.newValue, node, entry);
-        // The undo half of the patch has to be snapshotted here: this is the only moment
-        // the pre-edit state exists. (Through attempt, so an entry that will not
-        // serialize costs this edit its fast undo and not the edit itself.)
-        const beforeRecord = attempt(() => entryRecord(entry));
-        const result = mutateEntry(entry, () => node.setProperty(msg.columnId, msg.newValue));
-        if (result && typeof result === 'object' && result.error) {
-          webview.postMessage({
-            type: 'validationError',
-            reason: result.reason,
-            invalidValue: msg.newValue,
-            previousValue: msg.oldValue,
-          });
-          // A rejected edit leaves the model untouched (setProperty validates before it
-          // mutates), so repainting this entry from it is what puts the cell back.
-          postEntry(entry, entryRowId);
-          return;
-        }
-        const before = document.chunkXml;
-        const frag = serializeEntryToXml(entry).replace(/\n$/, '');
-        const span = findEntryObjectSpan(before, entrySelectorForLookup);
-        if (!span) {
-          // The node is already mutated and the text is not, so the model no longer
-          // describes the file. Rebuild from the text — the edit is refused, so the
-          // orphan mutation has to go rather than sit there looking applied. Before the
-          // message, because the repaint it triggers CLEARS the error banner.
-          document.repaintAll();
-          webview.postMessage({ type: 'error', message: 'Could not locate the entry text to update.' });
-          return;
-        }
-        const after = before.slice(0, span.offset) + frag + before.slice(span.offset + span.length);
-        // Each direction addresses the entry by the id the OTHER one leaves behind, and a
-        // RENAME makes those two different: the model now holds the new id, so that is
-        // what undo has to find; once undo has run they both hold the old one again, so
-        // that is what redo has to find.
-        const redoOps = attempt(() => [replaceOp(entry, entryRowId)]);
-        const patch =
-          beforeRecord && redoOps
-            ? { undo: [{ kind: 'replace' as const, rowId: entry.id, record: beforeRecord }], redo: redoOps }
-            : undefined;
-        // The catalog is a zip member this document only passes through, so carrying the
-        // rename into it is a member swap rather than a text edit — computed here, after the
-        // validation gate, so a rejected edit does not pay for reading the part. Null unless
-        // a definition actually carries the name.
-        const scPart = catalogRename
-          ? scXmlRenamePatch(document.zipMeta, catalogRename.oldName, catalogRename.newName)
-          : null;
-        document.pushEdit('Edit ' + msg.columnId, before, after, patch, scPart ?? undefined);
-        document.repaintOps([{ kind: 'replace', entryRowId, entry }]);
-        if (msg.columnId === 'Name') webview.postMessage({ type: 'selectRows', rowIds: [node.id] });
-      } catch (err) {
-        // Same reason as the !span branch, in both halves: setProperty may have landed
-        // before the throw, and the repaint clears the banner the message writes.
-        document.repaintAll();
-        webview.postMessage({ type: 'error', message: 'Failed to apply edit: ' + (err as Error).message });
-      }
-    };
-
-    // Shared with the JSON provider so both formats report an identical failure.
-    const applyCopy = (rowIds: readonly string[], mode: 'cut' | 'copy') => {
-      copyEntriesToClipboard(rowIds, mode, uriString, {
-        // From the model as it stands. A cut/copy changes no text at all, so a re-parse
-        // here could only reproduce the tree that is already there — and on a real
-        // customer dictionary that is ~3s to serialize one entry.
-        refresh: () => {
-          liveModel();
-        },
-        findNode,
-        post: (message) => webview.postMessage(message),
-        broadcast: broadcastClipboardState,
-      });
-    };
-
-    const applyPaste = async (rowId: string) => {
-      try {
-        const clip = getClipboard();
-        if (!clip) {
-          webview.postMessage({ type: 'error', message: 'Nothing to paste — the clipboard is empty.' });
-          return;
-        }
-        const model = liveModel();
-        const node = findNode(rowId);
-        let section = resolveSectionForPaste(model, node, rowId);
-        if (!section) {
-          webview.postMessage({ type: 'error', message: 'Could not resolve the target section.' });
-          return;
-        }
-        const isCut = clip.mode === 'cut';
-        const sameDoc = clip.sourceDocUri === uriString;
-        // Identity from the payloads the clipboard snapped at cut time, so the
-        // source-delete can't hit same-named entries in another namespace.
-        const srcSelectors = clip.items.map((it) => entrySelectorOf(it.payload));
-        const named = srcSelectors.filter((s) => !!s.name);
-
-        // A cut into the SAME section every item came from is a no-op move: just clear
-        // the mark. The broadcast repaints the rows that can carry one, and nothing else.
-        // With mixed sources it is NOT a no-op — the items from elsewhere really do move
-        // — so the whole paste proceeds.
-        if (isCut && sameDoc && clip.items.every((it) => it.sourceSection === section.name)) {
-          clearClipboard();
-          broadcastClipboardState();
-          return;
-        }
-
-        const before = document.chunkXml;
-        let working = before;
-        // The forward changes in the order they happen, each with its inverse.
-        const pairs: EntryOpPair[] = [];
-        const applied: AppliedOp[] = [];
-        let narrow = true;
-        // A same-document cut removes the source first so the pasted copy can keep the
-        // source's name — from the text AND from the model, because the uniqueness check
-        // inside the paste reads the MODEL's namespace and a source still standing there
-        // would push the copy to `Name1`.
-        if (isCut && sameDoc && named.length) {
-          working = deleteEntriesByNameXml(working, named);
-          const sources = named.map((t) => findEntryBySelector(model, t));
-          if (sources.every((e) => !!e)) {
-            const seen = new Set<string>();
-            for (const src of sources) {
-              // Two clipboard items can resolve to ONE model entry when their selectors
-              // name no distinguishing namespace, and removing it twice would throw on
-              // the second op — the same reason deleteEntriesByNameXml re-finds each span.
-              if (seen.has(src.id)) continue;
-              seen.add(src.id);
-              pairs.push({ redo: removeOp(src.id), undo: insertOp(src) });
-              applied.push(...applyEntryOps(model, [removeOp(src.id)]));
-            }
-          } else {
-            // The model cannot say which entry the clipboard means, so it catches up the
-            // old way — and the target section has to be re-resolved against the tree
-            // that just replaced it.
-            narrow = false;
-            const rebuilt = registerModel(working);
-            section = resolveSectionForPaste(rebuilt, findNode(rowId), rowId) ?? section;
-          }
-        }
-
-        // The fold attaches each new entry to the section itself (that is
-        // prepareEntryForPaste's job, and the uniqueness check needs it), APPENDING it —
-        // so whatever it added is the tail this count marks off.
-        const addedFrom = (section.children as any[]).length;
-        const { newText, selectIds } = pasteEntriesXml(working, section, clip.items.map((it) => it.payload));
-        // Indexing each new subtree and describing it for the undo stack is entryOps' job —
-        // the same call the JSON provider makes from its own paste and drop. The loop was
-        // written out here and in applyDrop instead, putting one rule in three places, and
-        // of those two copies only this one still said why the indexing is owed: a node id
-        // is a PATH, so an entry that joined the tree outside an op is in no index, and the
-        // row the paste selects would not resolve for the next edit.
-        const added = opsOfPastedEntries(section, addedFrom);
-        pairs.push(...added.pairs);
-        applied.push(...added.applied);
-        document.pushEdit('Paste', before, newText, narrow ? patchOfPairs(pairs) : undefined);
-        if (narrow) document.repaintOps(applied);
-        else document.repaintAll();
-        if (selectIds.length) webview.postMessage({ type: 'selectRows', rowIds: selectIds });
-        try {
-          // A cross-document cut removes the source from ITS document via that
-          // document's own format-appropriate deleter (JSON or binary), a second
-          // native undo step — exactly a cut in one file + paste in another.
-          if (isCut && !sameDoc && clip.sourceDocUri && named.length) {
-            await deleteFromSource(clip.sourceDocUri, named);
-          }
-        } finally {
-          // Cleared even if the source-delete throws: the paste above already
-          // succeeded, so leaving the cut live means the next paste duplicates the
-          // entry again. Matches the JSON provider.
-          if (isCut) {
-            clearClipboard();
-            broadcastClipboardState();
-          }
-        }
-      } catch (err) {
-        // A paste attaches its new node to the model before it can fail on the text, so
-        // the model may be a step ahead of chunkXml. Rebuild from the text, which is the
-        // state the user still has — first, because the repaint clears the banner.
-        document.repaintAll();
-        webview.postMessage({ type: 'error', message: `Failed to apply edit: ${(err as Error).message}` });
-      }
-    };
-
-    /**
-     * Create ONE new default entry from the Add gallery.
-     *
-     * The same edit as a paste with nothing on the clipboard: one fragment into the XML, one
-     * insert op for the undo stack, one narrow repaint. What the entry IS comes from
-     * `createEntry` (inside addNewEntryXml) — core's `addEntry`, shared with the JSON path, so
-     * an add in a compressed dictionary produces the same class, name and stamps as an add in
-     * a text one. The section is named by the message, because a gallery tile carries its own
-     * destination rather than reading one off the selection.
-     *
-     * Synchronous end to end — `chunkXml` in, `pushEdit` out — so a pinned run of tile clicks
-     * arriving faster than a write needs no queue here. The JSON provider's add does (see
-     * `queueAddEntry` there): its write is a `WorkspaceEdit` it has to await, so two handlers
-     * can interleave around it. Same gesture, two document kinds, one of them exposed.
-     */
-    const applyAddEntry = (msg: { section: string; className: string; rename: boolean }): void => {
-      try {
-        const model = liveModel();
-        const section = sectionByName(model, msg.section);
-        if (!section) {
-          webview.postMessage({ type: 'error', message: 'Could not resolve the target section.' });
-          return;
-        }
-        const before = document.chunkXml;
-        // Before the add: the mark the new tail is measured from (see applyPaste).
-        const addedFrom = (section.children as any[]).length;
-        const { newText, selectId } = addNewEntryXml(before, section, msg.className);
-        // Indexes the new subtree and states the insert for the undo — owed because the entry
-        // joined the tree inside `addEntry` rather than through an op.
-        const added = opsOfPastedEntries(section, addedFrom);
-        document.pushEdit('Add', before, newText, patchOfPairs(added.pairs));
-        document.repaintOps(added.applied);
-        if (selectId) {
-          webview.postMessage({ type: 'selectRows', rowIds: [selectId] });
-          // After the selection, which expands and scrolls the row into view. Unpinned only:
-          // during a pinned run the next click is another tile, not a name.
-          if (msg.rename) webview.postMessage({ type: 'beginRename', rowId: selectId });
-        }
-      } catch (err) {
-        // `addEntry` attaches the new node before the XML splice can fail, so the model may be
-        // a step ahead of chunkXml. Rebuild from the text — the state the user still has —
-        // first, because the repaint clears the banner.
-        document.repaintAll();
-        webview.postMessage({ type: 'error', message: `Failed to apply edit: ${(err as Error).message}` });
-      }
-    };
-
-    // --- Drag start: snapshot the dragged rows into the host drag register ------
-    // Each dragged row's owning entry is serialized (the payload the drop pastes)
-    // alongside the display facts (class/kind) the target webview needs to predict
-    // the drop, then the payload-free descriptor is broadcast so every open table
-    // renders feedback. The snapshot itself is shared with SlddTextEditorProvider
-    // (buildDragSnapshot); only getting a live model differs between the formats.
-    const applyDragStart = (msg: { rowIds: string[] }): void => {
-      try {
-        // From the model as it stands: starting a drag changes no text, so a re-parse
-        // could only rebuild the tree that is already there. See applyCopy.
-        liveModel();
-        const snap = buildDragSnapshot(msg.rowIds, findNode);
-        if (snap.items.length === 0) clearDrag();
-        else setDrag(uriString, snap.sourceSection, snap.sourceSectionLabel, snap.sourceIsDerived, snap.items);
-        broadcastDragState();
-      } catch (err) {
-        clearDrag();
-        broadcastDragState();
-        // Said, as a failed copy is — see SlddTextEditorProvider's applyDragStart.
-        webview.postMessage({ type: 'error', message: `Failed to drag: ${(err as Error).message}` });
-      }
-    };
-
-    const applyDragEnd = (): void => {
-      clearDrag();
-      broadcastDragState();
-    };
-
-    // --- Drop: complete the drag as copy/move + paste ---------------------------
-    // Identical in shape to SlddTextEditorProvider.applyDrop, using the XML
-    // transforms. A same-document move deletes the sources first (in the same
-    // text) so the pasted copies keep their names; a cross-document move pastes
-    // here, then deletes from the SOURCE document via the hub (which dispatches
-    // to the source's own format-appropriate deleter — JSON or binary).
-    const applyDrop = async (msg: { rowId: string; mode: 'copy' | 'move' }): Promise<void> => {
-      try {
-        const drag = getDrag();
-        if (!drag || drag.items.length === 0) {
-          webview.postMessage({ type: 'error', message: 'Nothing to drop.' });
-          return;
-        }
-        const payloads = drag.items.map((it) => it.payload);
-        const isMove = msg.mode === 'move';
-        const sameDoc = drag.sourceDocUri === uriString;
-        // Selectors, not bare names: a dragged entry's name is unique only within
-        // its namespace, so deleting by name alone could splice out a same-named
-        // entry in another section. See core's entrySelector.ts.
-        const sourceTargets = drag.items
-          .map((it) => entrySelectorOf(it.payload))
-          .filter((s) => s.name.length > 0);
-
-        const model = liveModel();
-        const before = document.chunkXml;
-        let working = before;
-        // The forward changes in the order they happen, each with its inverse.
-        const pairs: EntryOpPair[] = [];
-        const applied: AppliedOp[] = [];
-        let narrow = true;
-        let section = resolveSectionForPaste(model, findNode(msg.rowId), msg.rowId);
-        // A same-document move removes the originals first so the pasted copies keep
-        // their names — from the text and from the model, whose namespace the paste's
-        // uniqueness check reads. A copy, or a cross-document move, leaves this
-        // document's originals untouched here.
-        if (isMove && sameDoc && sourceTargets.length) {
-          working = deleteEntriesByNameXml(working, sourceTargets);
-          const sources = sourceTargets.map((t) => findEntryBySelector(model, t));
-          if (sources.every((e) => !!e)) {
-            const seen = new Set<string>();
-            for (const src of sources) {
-              // A multi-select drag can list the same entry twice (two selected rows of
-              // one entry), and removing it twice would throw on the second op — the same
-              // reason deleteEntriesByNameXml re-finds each span.
-              if (seen.has(src.id)) continue;
-              seen.add(src.id);
-              pairs.push({ redo: removeOp(src.id), undo: insertOp(src) });
-              applied.push(...applyEntryOps(model, [removeOp(src.id)]));
-            }
-          } else {
-            // At least one source is not something the model can name unambiguously, so
-            // it catches up the old way and the target section is re-resolved against the
-            // tree that replaced it.
-            narrow = false;
-            const rebuilt = registerModel(working);
-            section = resolveSectionForPaste(rebuilt, findNode(msg.rowId), msg.rowId);
-          }
-        }
-        if (!section) {
-          webview.postMessage({ type: 'error', message: 'Could not resolve the target section.' });
-          document.repaintAll();
-          return;
-        }
-
-        // The fold attaches each new entry to the section as it goes (see
-        // foldPasteEntries), appending — so what it added is the tail after this count.
-        const addedFrom = (section.children as any[]).length;
-        const { newText, selectIds } = pasteEntriesXml(working, section, payloads);
-        // Same call, and for the same reason, as applyPaste above.
-        const added = opsOfPastedEntries(section, addedFrom);
-        pairs.push(...added.pairs);
-        applied.push(...added.applied);
-        document.pushEdit(isMove ? 'Move' : 'Copy', before, newText, narrow ? patchOfPairs(pairs) : undefined);
-        if (narrow) document.repaintOps(applied);
-        else document.repaintAll();
-        if (selectIds.length) webview.postMessage({ type: 'selectRows', rowIds: selectIds });
-
-        // Cross-document move: remove the originals from the SOURCE document via
-        // its own deleter (a second native undo step on that document).
-        if (isMove && !sameDoc) {
-          await deleteFromSource(drag.sourceDocUri, sourceTargets);
-        }
-      } catch (err) {
-        // Same as applyPaste: the fold attaches nodes as it goes, so a failure part-way
-        // can leave the model ahead of chunkXml. Rebuild from the text.
-        document.repaintAll();
-        webview.postMessage({ type: 'error', message: `Failed to apply edit: ${(err as Error).message}` });
-      } finally {
-        // A drop ends the drag whatever became of it — see SlddTextEditorProvider's applyDrop.
-        clearDrag();
-        broadcastDragState();
-      }
-    };
-
+    // This editor's own: its edits, the clipboard and row drags, each the table's command.
     const sub = webview.onDidReceiveMessage((msg: TableToHostMessage) => {
-      if (msg?.type === 'ready') post();
-      else if (msg?.type === 'select') this.onSelect?.(uriString, Array.isArray(msg.rowIds) ? msg.rowIds : []);
-      else if (msg?.type === 'edit') applyEdit(msg);
-      else if (msg?.type === 'copy') applyCopy(msg.rowIds, 'copy');
-      else if (msg?.type === 'cut') applyCopy(msg.rowIds, 'cut');
-      else if (msg?.type === 'delete') applyDelete(msg.rowIds);
-      else if (msg?.type === 'addChild') applyStructural(msg.rowId, (xml, node) => addChildXml(xml, node), 'Add child');
-      else if (msg?.type === 'paste') void applyPaste(msg.rowId);
-      else if (msg?.type === 'addEntry') applyAddEntry(msg);
-      else if (msg?.type === 'dragStart') applyDragStart(msg);
-      else if (msg?.type === 'dragEnd') applyDragEnd();
-      else if (msg?.type === 'drop') void applyDrop(msg);
-      else if (msg?.type === 'navigate') {
-        if (typeof msg.target === 'string') this.onNavigate?.(msg.target);
-      } else if (msg?.type === 'requestMatrix') {
-        // A Variable Editor panel is opening: send its cells. One shared answer for
-        // all four webview hosts — see matrixRequest.ts.
-        answerMatrixRequest(webview, uriString, msg.nodeId);
-      } else if (msg?.type === 'requestChildren') {
-        // A row the payload deferred is being opened: send the rows under it
-        // (childRequest.ts). The filler is a no-op because THIS view's payload fills no
-        // Usage column either — a fetched row has to match its siblings, and matching
-        // means empty here. `uriString` resolves because findNode prefers the global
-        // registry, which is keyed by the node id this provider's prefixed srcId is
-        // embedded in; that is the same lookup the Property Inspector's selection uses.
-        void answerChildRequest(webview, uriString, msg.nodeId, name, async () => false, planner);
-      } else if (msg?.type === 'undo' || msg?.type === 'redo') void vscode.commands.executeCommand(msg.type);
+      if (dispatchCommon(msg, common)) return;
+      if (msg?.type === 'edit') table.edit?.(msg);
+      else if (msg?.type === 'copy') table.copy?.(msg.rowIds);
+      else if (msg?.type === 'cut') table.cut?.(msg.rowIds);
+      else if (msg?.type === 'delete') table.delete?.(msg.rowIds);
+      else if (msg?.type === 'addChild') table.addChild?.(msg.rowId);
+      else if (msg?.type === 'paste') table.paste?.(msg.rowId);
+      else if (msg?.type === 'addEntry') table.addEntry?.(msg);
+      else if (msg?.type === 'dragStart') table.dragStart?.(msg.rowIds);
+      else if (msg?.type === 'dragEnd') table.dragEnd?.();
+      else if (msg?.type === 'drop') table.drop?.(msg.rowId, msg.mode);
     });
 
+    // So the Add-gallery keybinding, which has no view of its own to act on, can open this one's
+    // gallery when this is the panel the user is looking at.
+    registerAddGalleryView(webviewPanel, () => void webview.postMessage({ type: 'openAddGallery' }));
     const navSub = wireNavigateSelect(webview, uriString);
 
     webview.html = renderTableWebview(webview, distRoot);
 
     webviewPanel.onDidDispose(() => {
-      unregisterWebview(webview);
+      panel.dispose();
+      // Its registers and its drag, and with the last table the document's source deleter and its
+      // Status column's baseline.
+      table.dispose();
       unregisterAddGalleryView(webviewPanel);
-      document.views.delete(view);
-      // If a drag originated from this now-closing view, drop it so a stale
-      // register can't complete against another document.
-      if (getDrag()?.sourceDocUri === uriString) {
-        clearDrag();
-        broadcastDragState();
-      }
       sub.dispose();
       navSub.dispose();
-      // Only once the LAST view of this document closes. Both of these are keyed by URI,
-      // i.e. document-scoped, so tearing them down when ANY view closed left a surviving
-      // split panel unable to complete a cross-document move and showing no Modified
-      // marks at all — while the document itself stayed open and editable.
-      if (document.views.size === 0) {
-        unregisterSourceDeleter(uriString);
-        clearBaseline(uriString);
-      }
     });
   }
 
-  // --- Save / backup / revert (the safety gate lives here) ---
-  async saveCustomDocument(document: BinarySlddDocument, _token: vscode.CancellationToken): Promise<void> {
-    // A save used to read the dictionary THREE times — the gate, then the re-baseline,
-    // then the repaint's rebuild — for three trees that describe the same unchanged
-    // chunkXml. On a real 2.6 MB dictionary that is ~3.1 s each, so ~9 s of a save spent
-    // re-deriving what the first read already had. Now: read once, here.
-    const gated = await this.writeTo(document, document.uri);
-    // Re-baseline to the just-saved content so per-row "Modified" marks clear,
-    // then repaint (mirrors SlddTextEditorProvider's onDidSaveTextDocument path).
-    // Baseline BEFORE painting, or the paint diffs against the pre-save baseline and
-    // stamps "Modified" on rows the save just made clean.
-    this.reBaseline(document, gated);
-    // Wide on purpose: a save clears the Modified mark on EVERY row that had one, which
-    // is the one repaint that is genuinely about the whole table. From 'registered'
-    // because the line above has just put the saved tree there.
-    document.repaintAll('registered');
+  // --- Save / backup / revert (the safety gate is the engine's) ---
+
+  async saveCustomDocument(document: BinarySlddDocument, token: vscode.CancellationToken): Promise<void> {
+    // Written again if the stack moved while it was being written (settledSave.ts).
+    const unfinished = unfinishedSave(
+      document,
+      () => this._onDidChangeCustomDocument.fire({ document }),
+      (message) => this.showError(message),
+    );
+    await saveSettled(document.edits, token, () => this.writeDocument(document), unfinished);
+  }
+
+  /**
+   * One write of the document as it stands, the save's own: one round of `saveSettled`. True when it
+   * landed behind a newer save that had already landed (the engine's answer).
+   */
+  private async writeDocument(document: BinarySlddDocument): Promise<boolean> {
+    // The gate and the zip run before the first await, so the text gated and zipped is the text
+    // the document held when the save was called; an edit landing on the awaits below goes into
+    // the next save, as its text does. The disk check runs after them, right before the write,
+    // so the gap a change can slip through is as small as it can be.
+    document.saving = true;
+    let save: BinarySave | undefined;
+    try {
+      save = document.engine.beginSave();
+      await refuseIfChangedOnDisk(document, BinarySlddEditorProvider.viewType, (m) => this.askSaveConflict(m));
+      // What a later save and the watcher compare the disk with, read off the written file
+      // itself where the write could: a stat after it would take an outside write landing just
+      // after for this one, and the next save would write over that without asking. The
+      // watcher's event for this write then finds the disk matching, and ignores it.
+      document.stamp = await this.writeUserFile(document.uri, save.bytes);
+    } catch (err) {
+      // Nothing was written, so the edits it took are unsaved again.
+      if (save) document.engine.notSaved(save);
+      throw err;
+    } finally {
+      document.saving = false;
+    }
+    document.inConflict = false;
+    document.overwriteStamp = undefined;
+    // What the next save is held to: the text this one wrote. Then the Status column's baseline
+    // from it, and every row painted from the tree the save registered.
+    return document.engine.saved(save);
   }
 
   async saveCustomDocumentAs(
     document: BinarySlddDocument,
     dest: vscode.Uri,
-    _token: vscode.CancellationToken,
+    token: vscode.CancellationToken,
   ): Promise<void> {
-    await this.writeTo(document, dest);
+    // Onto the file itself, by its own name or another link to it: that is a save, and has to
+    // move the stamp, the save gate's chunk and the dirty flag as one does, or the next save
+    // would take its own write for an outside one. As the MAT-file editor's Save As.
+    if (dest.toString() === document.uri.toString() || (await sameFile(dest, document.uri))) {
+      return this.saveCustomDocument(document, token);
+    }
+    // Gated as a save is; nothing of the document moves.
+    await this.writeUserFile(dest, document.engine.serialize());
   }
 
   async revertCustomDocument(document: BinarySlddDocument, _token: vscode.CancellationToken): Promise<void> {
-    const bytes = await vscode.workspace.fs.readFile(document.uri);
-    const zip = unzipSync(bytes);
-    const chunk = zip[DATA_PART_XML];
-    if (chunk) {
-      document.chunkXml = new TextDecoder().decode(chunk);
-      // The parts too, and for the same reason: an edit can have patched one of them (a
-      // rename carried into the System Composer catalog), and a revert that restored only
-      // the chunk would leave the entry named as the file spells it beside a catalog that
-      // no longer classifies it — then write that pair out on the next save.
-      document.resetParts(zip);
+    // VS Code marks the document clean as it asks for this, without waiting for it. The read
+    // comes first, so that the watcher, which reads the dirty-flag copy, does not reload over
+    // a revert still reading; the copy is marked clean once the read is in, either way. As the
+    // MAT-file editor's revert. A revert also ends a save conflict, as it does for a text file,
+    // whether or not its read succeeds.
+    //
+    // The file is gone, or is no dictionary: VS Code shows the document clean, so it must not go on
+    // holding the edits it dropped. It is put back to the file as it last read or wrote it, under
+    // the stamp it already holds, so that a save still asks about a file that changed. The error
+    // says why to VS Code, which shows it.
+    let read: DiskRead;
+    try {
+      read = await readStamped(document.uri);
+    } catch (err) {
+      document.edits.reverted();
+      document.revertToSaved();
+      throw err;
     }
-    // Wide on purpose: a revert replaces the whole document, so there is no narrower
-    // truth to tell the table than "everything you are showing came from elsewhere".
-    document.repaintAll();
+    document.edits.reverted();
+    try {
+      document.replace(read.stamp, read.bytes);
+    } catch (err) {
+      document.revertToSaved();
+      throw err;
+    }
   }
 
   async backupCustomDocument(
@@ -1347,22 +306,14 @@ export class BinarySlddEditorProvider implements vscode.CustomEditorProvider<Bin
     ctx: vscode.CustomDocumentBackupContext,
     _token: vscode.CancellationToken,
   ): Promise<vscode.CustomDocumentBackup> {
-    // 'backup', NOT 'save' — and this is the difference the user feels most.
-    //
-    // VS Code asks for a hot-exit backup about a second after every edit to a dirty
-    // custom document, and this used to run the save gate: on a real 2.6 MB dictionary
-    // that is 3.1 s of re-parse plus 0.7 s of zip, all of it synchronous on the
-    // extension host. So an undo pressed just after an edit did not wait on the undo —
-    // which is 0.3 ms of entry ops — it waited behind THIS. (Redo felt instant because
-    // the undo had returned the document to clean, so VS Code deleted the backup
-    // instead of writing another one.)
-    //
-    // A backup is a scratch copy of what the editor already holds, so verifying it
-    // proves nothing the save gate will not prove again before the user's file on disk
-    // is touched.
-    await this.writeTo(document, ctx.destination, 'backup');
+    // Ungated, at the zip's fastest level: VS Code asks for a hot-exit backup about a second after
+    // every edit to a dirty custom document, and a backup is a scratch copy of what the editor
+    // already holds, which the save gate proves again before the user's file is touched.
+    await vscode.workspace.fs.writeFile(ctx.destination, document.engine.backup());
     return {
-      id: ctx.destination.toString(),
+      // With the stamp of the file these edits were made over, which a restore's first save
+      // compares the file with (backupId.ts).
+      id: backupId(ctx.destination.toString(), document.stamp),
       delete: async () => {
         try {
           await vscode.workspace.fs.delete(ctx.destination);
@@ -1371,83 +322,5 @@ export class BinarySlddEditorProvider implements vscode.CustomEditorProvider<Bin
         }
       },
     };
-  }
-
-  // Re-capture the per-URI baseline from the document's current chunkXml so
-  // per-row "Modified" marks reset after a save. Rebuilds the model under the
-  // document's srcId (the same source post() paints from) and snapshots it.
-  //
-  // `gated` is the read the save gate already did — reused when it is still a read of the
-  // document's payload, which is the normal path and the reason a save reads a big
-  // dictionary once instead of three times. If chunkXml moved on under it (an edit landing
-  // on the save's `writeFile` await), or if a caller brought nothing, this reads it again:
-  // this method's contract is "get a tree that matches chunkXml and snapshot it", and
-  // skipping it instead would leave every edited row wearing a "Modified" dot after a
-  // successful save.
-  private reBaseline(document: BinarySlddDocument, gated?: ParsedChunk | null): void {
-    try {
-      const reuse = gated && gated.chunkXml === document.chunkXml ? gated : null;
-      DataModel.removeDataSource(document.srcId);
-      // The sink is threaded here too, though nothing reads it on this path: this
-      // re-registration is what the session holds until the next post(), and a node
-      // that carries its warnings on one route into the session and not on another is
-      // how a source silently stops reporting. When the gate's read is reused, its sink
-      // comes with it — the node layer must append to the list the parse already filled,
-      // or the re-registered source reports only half of what the file's read found.
-      const warnings: ParseWarning[] = reuse?.warnings ?? [];
-      const content = reuse?.content ?? readSlddParts(document.chunkXml, document.zipMeta, warnings);
-      const node = DataModel.addDataSource(
-        document.srcId,
-        content,
-        { path: document.metaPath },
-        warnings,
-      );
-      captureBaseline(document.uri.toString(), node);
-    } catch {
-      /* leave baseline as-is on parse failure */
-    }
-  }
-
-  // Write chunkXml + the pass-through zip parts back out as a .sldd.
-  //
-  // Two callers, and they want different things from it:
-  //
-  //  - 'save' overwrites a file the user owns, so it is GATED: re-parse chunkXml first
-  //    and throw on failure — VS Code then keeps the document dirty and shows the
-  //    error, and the on-disk file is never touched. This is the call site the
-  //    reads-as-empty rule in readSlddParts matters most for: a chunk the reader cannot
-  //    read yields a dictionary with no entries, and zipping that over the file on disk
-  //    would take every entry with it, silently. It also compresses properly, because
-  //    the result is what the user keeps.
-  //
-  //  - 'backup' writes VS Code's hot-exit scratch copy, which is thrown away when the
-  //    document goes clean or closes cleanly. It skips the gate (see
-  //    backupCustomDocument — that parse is seconds of extension-host time between an
-  //    edit and the next thing the user does) and compresses at level 1, which on a
-  //    2.6 MB dictionary is 0.65 s against 0.74 s for a file nobody keeps.
-  //
-  // The gate's read is RETURNED rather than dropped, because the caller that re-baselines
-  // after a save needs exactly it: a second read of the same string is seconds of work for
-  // an answer already in hand. 'backup' gates nothing, so it has nothing to return.
-  private async writeTo(
-    document: BinarySlddDocument,
-    dest: vscode.Uri,
-    mode: 'save' | 'backup' = 'save',
-  ): Promise<ParsedChunk | null> {
-    let gated: ParsedChunk | null = null;
-    if (mode === 'save') {
-      try {
-        const warnings: ParseWarning[] = [];
-        const chunkXml = document.chunkXml;
-        gated = { chunkXml, content: readSlddParts(chunkXml, document.zipMeta, warnings), warnings };
-      } catch (err) {
-        throw new Error('Refusing to save: the document did not re-parse (' + (err as Error).message + ').');
-      }
-    }
-    const zipEntries: Record<string, Uint8Array> = { ...document.zipMeta };
-    zipEntries[DATA_PART_XML] = new TextEncoder().encode(document.chunkXml);
-    const zipped = zipSync(zipEntries, { level: mode === 'save' ? 6 : 1 });
-    await vscode.workspace.fs.writeFile(dest, zipped);
-    return gated;
   }
 }

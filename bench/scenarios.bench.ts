@@ -14,9 +14,9 @@
 //   a tab      `sourceCache.parsedModelOf` for a model's parse and then
 //              `SlddModel.getModelFromParsed` for its rows — BinaryEditorProvider.post's
 //              own sequence — or `SlddModel.getModelFromBytes` for a dictionary/MAT-file
-//   Usage      `usagePlan.planSummaries`
-//   the tree   `structuralIndex.graphSourcesOf` + `RelGraph`
-//   search     `nameScan.namesOfFile`, batched by the real `mapLimited`
+//   Usage      core's `planSummaries`, which view's `UsageGraphs` runs
+//   the tree   view's `FolderHierarchy` (`graphSourcesOf` + `RelGraph`)
+//   search     view's `NameIndex` (`namesOfFile`, batched by the real `mapLimited`)
 //
 // A benchmark that re-derived any of those would measure the benchmark. Until phase 7
 // three of them WERE re-derived: `openModel`, `buildNameIndex` and `buildTree` were
@@ -31,11 +31,11 @@
 //     already validated for this design: the v1.19.0 numbers taken this way tracked the
 //     real window (621 ms here against 654 ms there).
 //   * the three vscode-side ENTRY POINTS, each of which is `findFiles` plus a reader
-//     literal over a module that IS imported here. `nameIndex.build` becomes
+//     literal over a module that IS imported here. `nameIndex`'s `NameIndex` becomes
 //     `buildNameIndex` (with `dirtyBytes: () => null` — nothing is open in an editor
 //     here, so the override that layers over the cache is inert);
-//     `SectionsTreeProvider.buildGraph` becomes `buildTree` (with the project store the
-//     cache deliberately never holds); `sourceReads.parsedModelForTab` becomes
+//     `SectionsTreeProvider`'s `FolderHierarchy` becomes `buildTree` (with the project store
+//     the cache deliberately never holds); `sourceReads.parsedModelForTab` becomes
 //     `parsedForTab` (version from the `stat`, then an UNCAPPED eager read, because a tab
 //     must not refuse the file the user named).
 //   * the ONE cache. `sourceReads.ts` names the window's `SourceCache` and imports
@@ -91,42 +91,38 @@ vi.mock('../node_modules/data-explorer-core/dist/datamodel/parser/ModelParser.js
 
 import { readdirSync, readFileSync, realpathSync, statSync, utimesSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { DataModel } from 'data-explorer-core';
-import { toArrayBuffer } from '../src/common/bytes.js';
-import { basename } from '../src/common/pathUtil.js';
-import { GRAPH_EXTS, SUPPORTED_EXTS } from '../src/common/fileTypes.js';
-import { RelGraph } from '../src/host/graphModel.js';
-import { mapLimited } from '../src/host/mapLimited.js';
-import type { NameRecord } from '../src/host/nameExtract.js';
-import { namesOfFile, type NameReader } from '../src/host/nameScan.js';
-import { scanSldd } from '../src/host/slddContent.js';
-import { isZipBytes } from '../src/host/slddFormat.js';
-import { parsedModelOf } from '../src/host/sourceCache.js';
-import { graphSourcesOf, type GraphReader } from '../src/host/structuralIndex.js';
-import * as SlddModel from '../src/host/SlddModel.js';
 import {
-  newUsageCache,
+  DataModel,
+  GRAPH_EXTS,
+  MAX_SCAN_BYTES,
+  newSourceCache,
+  parsedModelOf,
   planSummaries,
-  type PlanFile,
-  type PlanReader,
-  type UsageCache,
-} from '../src/host/usagePlan.js';
+  SUPPORTED_EXTS,
+  type SourceCache,
+  type SourceFile,
+  type SourceReader,
+} from 'data-explorer-core';
+import { toArrayBuffer } from '../src/common/bytes.js';
+import {
+  basename,
+  FolderHierarchy,
+  NameIndex,
+  scanSldd,
+  type GraphReader,
+  type HierarchyItem,
+  type NameReader,
+  type NameRecord,
+} from 'data-explorer-view/model';
+import { isZipBytes } from '../src/host/slddFormat.js';
+import * as SlddModel from 'data-explorer-view/host';
 
 const CORPUS = fileURLToPath(new URL('corpus/', import.meta.url));
 const REPEATS = Math.max(1, Number(process.env.BENCH_REPEATS ?? 3));
 
-/**
- * The largest file a scan will read — src/host/scanRead.ts's `MAX_SCAN_BYTES`, which
- * cannot be imported here because that module imports `vscode`. Copied rather than
- * dropped so the reader below makes the same two refusals the real one does; nothing
- * in the corpus is near it, so it changes no number, but a reader without it would be
- * a different reader.
- */
-const MAX_SCAN_BYTES = 0x1fffffe8;
-
 // --- The corpus, as the extension's two globs see it --------------------------
 
-interface CorpusFile extends PlanFile {
+interface CorpusFile extends SourceFile {
   /** Absolute filesystem path — what node `fs` is given. */
   fsPath: string;
 }
@@ -188,7 +184,7 @@ function projectStore(): Record<string, string> {
  * than per process, for the same reason as above.
  */
 class World {
-  readonly cache: UsageCache = newUsageCache();
+  readonly cache: SourceCache = newSourceCache();
   /** `parseModel` calls, counted off `cache.parsed` — see `counting`. */
   parses = 0;
   /** The same, per file basename — scenario 3's headline is one file's count. */
@@ -217,9 +213,9 @@ class World {
 
   /**
    * The reader the plan is given: `version` from the `stat` alone, `bytes` counted.
-   * Mirrors usageSources.readerFor over node `fs`.
+   * Mirrors sourceReads.readerFor over node `fs`.
    */
-  reader(): PlanReader {
+  reader(): SourceReader {
     const byUri = new Map(TREE_FILES.map((f) => [f.uriString, f]));
     return {
       version: async (file) => {
@@ -260,7 +256,7 @@ class World {
 
   /**
    * The tree's reader: this world's, plus the project store — SectionsTreeProvider.reader's
-   * own literal. A `.prj` is fetched per build and never cached (sourceCache.ts says why),
+   * own literal. A `.prj` is fetched per build and never cached (core's sourceCache.ts says why),
    * so the walk below is outside the read counters exactly as it was before: it is not a
    * read of a versioned source file.
    */
@@ -274,7 +270,7 @@ class World {
    * `sourceCache.parsedModelOf` is the only place this host calls `parseModel`, and it
    * stores what it parsed under the file's content version — so a `cache.parsed` entry
    * that is a NEW OBJECT is one parse and an entry that is the same object is none. This
-   * is the same ledger `parseOnce.test.ts` and `nameScan.test.ts` count with, and it
+   * is the same ledger `nameScan.test.ts` and core's `parseOnce.test.ts` count with, and it
    * replaces the pre-phase-2 counting off `cache.models`: a model summarised from a parse
    * someone else made now adds a `models` entry with no parse behind it, so that counter
    * would over-report from here on.
@@ -353,36 +349,41 @@ class World {
   }
 
   /**
-   * The sections tree: `graphSourcesOf` over the shared cheap tier, then
-   * `new RelGraph(sources)` — SectionsTreeProvider.buildGraph, minus the `findFiles`.
+   * The sections tree: SectionsTreeProvider's `FolderHierarchy`, over the shared cheap tier,
+   * minus the `findFiles`.
    */
-  async buildTree(): Promise<RelGraph> {
+  private readonly tree = new FolderHierarchy({
+    files: { list: async () => TREE_FILES },
+    reader: () => this.graphReader(),
+    cache: this.cache,
+  });
+
+  /** `SectionsTreeProvider.rebuild()`, then the `getChildren()` that builds the graph again. */
+  async buildTree(): Promise<HierarchyItem[]> {
     return this.counting(async () => {
-      const graph = new RelGraph(await graphSourcesOf(this.cache, this.graphReader(), TREE_FILES));
-      // The provider's first `getChildren()` — so anything the graph defers to a walk is
-      // inside the measurement rather than after it.
-      graph.roots();
-      return graph;
+      this.tree.rebuild();
+      // The top level drawn, so anything the graph defers to a walk is inside the
+      // measurement rather than after it.
+      return this.tree.roots();
     });
   }
 
   /**
-   * The name index's full build: `nameScan.namesOfFile` for every graph file, batched by
-   * the same `mapLimited` at the same concurrency — `nameIndex.build`, minus the
-   * `findFiles`, and including its rule that an empty bucket is not stored.
+   * The name index's full build: the window's view `NameIndex` (`namesOfFile` for every graph
+   * file, batched by `mapLimited` at the same concurrency, an empty bucket not stored), minus
+   * the `findFiles`.
    */
-  async buildNameIndex(): Promise<Map<string, NameRecord[]>> {
+  private readonly names = new NameIndex({
+    files: { list: async () => GRAPH_FILES },
+    reader: () => this.nameReader(),
+    cache: this.cache,
+  });
+
+  async buildNameIndex(): Promise<NameRecord[]> {
     return this.counting(async () => {
-      const reader = this.nameReader();
-      const found = await mapLimited(GRAPH_FILES, async (file) => ({
-        file,
-        records: await namesOfFile(this.cache, reader, file),
-      }));
-      const index = new Map<string, NameRecord[]>();
-      for (const { file, records } of found) {
-        if (records.length > 0) index.set(file.uriString, records);
-      }
-      return index;
+      // `nameIndex.invalidate()`, then the first search's `listEntries()`, which builds it.
+      this.names.invalidate();
+      return this.names.list();
     });
   }
 
